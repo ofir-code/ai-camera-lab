@@ -242,11 +242,10 @@ def start_timecode(path, chapter_only=False):
 
 
 def timecode_offset(path_a, path_b):
-    """Seconds into video A at which video B started, from the start timecodes (+ both readings)."""
+    """Seconds into video A at which video B started, from the start timecodes (+ both readings). Each timecode is
+    turned into seconds at its own camera's frame rate, so cameras recording at different rates (e.g. 100 and 50 fps)
+    can be lined up too; the switch lights then check the sync (pipeline.check_sync)."""
     a, b = start_timecode(path_a), start_timecode(path_b)
-    if abs(a['fps'] - b['fps']) > 0.01:
-        raise TimecodeError(f"The videos have different frame rates ({a['fps']:.3f} / {b['fps']:.3f} fps) - "
-                            'record both cameras with the same settings.')
     off = b['seconds'] - a['seconds']
     if off > 12 * 3600:          # recorded across midnight
         off -= 24 * 3600

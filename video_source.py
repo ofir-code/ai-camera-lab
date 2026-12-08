@@ -348,9 +348,62 @@ def camera_serial(path):
     return m.group().decode() if m else None
 
 
-def camera_notes(info, fmt):
+GOPRO_LENSES = {'L': 'Linear', 'W': 'Wide', 'S': 'SuperView', 'H': 'HyperView', 'N': 'Narrow', 'X': 'Max SuperView'}
+
+
+def parse_gopro_settings(data):
+    """The settings a GoPro writes in a video's udta box (GPMF): dict(stabilization=bool or None, stabilization_mode,
+    lens ('Linear', 'Wide', ...), fov_deg) - keys missing when not found."""
+    import struct
+    out = {}
+    def value(key):
+        i = data.find(key)
+        if i < 0 or i + 8 > len(data):
+            return None
+        typ, size, rep = data[i + 4:i + 5], data[i + 5], struct.unpack('>H', data[i + 6:i + 8])[0]
+        raw = data[i + 8:i + 8 + size * rep]
+        if typ == b'c':
+            return raw.decode('latin1', 'replace').strip('\x00 ')
+        if typ == b'f' and len(raw) >= 4:
+            return struct.unpack('>f', raw[:4])[0]
+        return None
+    eis, mode, lens, fov = value(b'EISE'), value(b'EISA'), value(b'VFOV'), value(b'ZFOV')
+    if eis:
+        out['stabilization'] = eis.upper().startswith('Y')
+    if mode:
+        out['stabilization_mode'] = mode
+    if lens:
+        out['lens'] = GOPRO_LENSES.get(lens, lens)
+    if fov is not None:
+        out['fov_deg'] = round(float(fov), 2)
+    return out
+
+
+def gopro_settings(path):
+    """The lens mode and stabilization a GoPro recorded this video with (parse_gopro_settings), or {}."""
+    import timecode as tc   # the MP4 box reader lives there
+    try:
+        with open(path, 'rb') as f:
+            moov = tc._child(f, 0, os.path.getsize(path), 'moov')
+            udta = moov and tc._child(f, *moov, 'udta')
+            if not udta:
+                return {}
+            f.seek(udta[0])
+            data = f.read(min(udta[1] - udta[0], 4 * 1024 * 1024))
+    except (OSError, ValueError, IndexError):
+        return {}
+    return parse_gopro_settings(data)
+
+
+def camera_notes(info, fmt, settings=None):
     """Hints about a camera's settings (one chapter's info from VideoSource + video_format) for the lab setup."""
     out = []
+    settings = settings or {}
+    if settings.get('stabilization'):
+        out.append(f'! Stabilization is ON ({settings.get("stabilization_mode") or "HyperSmooth"}): the camera crops and '
+                   'shifts every frame, so the 3D model of a fixed camera does not hold - turn HyperSmooth OFF.')
+    if settings.get('lens') and settings['lens'] != 'Linear':
+        out.append(f'! Lens "{settings["lens"]}": use Linear (straight lines stay straight; the 3D model is steadier).')
     if fmt and fmt.get('ten_bit'):
         out.append('10-bit video: decoding is slower and the app uses 8 bits anyway - set the camera to 8-bit '
                    '(turn "10-bit color" off).')

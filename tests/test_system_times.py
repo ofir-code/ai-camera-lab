@@ -44,9 +44,15 @@ class ApplySystemTimes(unittest.TestCase):
         return {'AL-RT-H1': dict(time='11:25', cols=cols)}
 
     def test_sheet_names(self):
-        self.assertEqual(stt.sheet_key('AL-RT-H1'), ('AL', 'right', 'upper', 1))
-        self.assertEqual(stt.sheet_key('YE-LT-l3'), ('YE', 'left', 'lower', 3))
+        self.assertEqual(stt.sheet_key('AL-RT-H1'), ('AL', 'right', 'upper', 1, ''))
+        self.assertEqual(stt.sheet_key('YE-LT-l3'), ('YE', 'left', 'lower', 3, ''))
+        self.assertEqual(stt.sheet_key('ayelet-rth-1'), ('AYELET', 'right', 'upper', 1, ''))
+        self.assertEqual(stt.sheet_key('Adam-ltl-3'), ('ADAM', 'left', 'lower', 3, ''))
+        self.assertEqual(stt.sheet_key('ayelet-rtlshorts2'), ('AYELET', 'right', 'lower', 2, 'shorts'))
         self.assertIsNone(stt.sheet_key('AL-practice1'))
+        sheets = {n: n for n in ('ayelet-rtl-2', 'ayelet-rtlshorts2')}
+        self.assertEqual(stt.sheet_for(sheets, 'lower', 'right', 2, 'right_leg')[0], 'ayelet-rtl-2')
+        self.assertEqual(stt.sheet_for(sheets, 'lower', 'right', 2, 'right_leg_shorts')[0], 'ayelet-rtlshorts2')
 
     def test_hits_misses_and_times(self):
         presses = [500, 450, None, 520, 480, 600]

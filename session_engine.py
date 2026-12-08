@@ -28,6 +28,8 @@ import video_source as vs
 POSE_MODELS = {'full': 1, 'heavy': 2}   # MediaPipe Pose model_complexity: heavy is ~3x slower, steadier
 MP_MAX_SIDE = 1280        # frames are shrunk to this before MediaPipe (its models work on ~256 px crops)
 MOTION_EVERY = 10         # camera movement is measured every 10th frame (it changes slowly)
+POSE_MAX_FPS = 50         # MediaPipe runs at most this often: at 100 fps on every 2nd frame (the frames between are
+                          # filled in from their neighbours); the lights are still measured on every frame
 # Pose points that can touch a switch, both sides: wrists, pinky, index, thumb / ankles, heels, toes
 TOUCH_POINTS = {limb: sorted(i for side in ('left', 'right') for i in ek.LIMBS[limb]['touch_points'][side])
                 for limb in ('upper', 'lower')}
@@ -155,6 +157,30 @@ def pose_input(frame, rgb_small, area):
     return cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
 
 
+def drop_outside(cache, area):
+    """Leave out the frames where the person MediaPipe followed has the middle of the hips outside the participant
+    area (x0, y0, x1, y1 as fractions): that is someone else (the experimenter), not the subject. Their body points
+    become NaN and their touches none (inf), so they are neither measured nor drawn. MediaPipe still sees the whole
+    picture (cutting the picture to the area cut off the subject's head when lying back, and lost the body).
+    Changes the cache in place. Returns the number of frames left out."""
+    if not area:
+        return 0
+    pose = np.array(cache['pose'], np.float32)
+    w, h = cache['meta']['size']
+    hx, hy = pose[:, [23, 24], 0].mean(axis=1) / w, pose[:, [23, 24], 1].mean(axis=1) / h
+    x0, y0, x1, y1 = area
+    out = np.isfinite(hx) & ~((hx >= x0) & (hx <= x1) & (hy >= y0) & (hy <= y1))
+    if out.any():
+        pose[out] = np.nan
+        for k in ('touch_upper', 'touch_lower'):
+            if k in cache:
+                t = np.array(cache[k], np.float32)
+                t[:, out] = np.inf
+                cache[k] = t
+        cache['pose'] = pose
+    return int(out.sum())
+
+
 def landmarks_to_pixels(landmarks, w, h, area=None):
     """MediaPipe's landmarks (x, y as fractions of the picture it got, visibility) -> 33 x 3: x, y in the whole
     frame's pixels and visibility."""
@@ -186,6 +212,8 @@ def load_cache(video_path, out_dir, boxes=None, model=None, roi='any'):
         return None
     if roi != 'any' and (meta.get('roi') or None) != (list(roi) if roi else None):
         return None
+    if meta.get('pose_step', 1) != pose_step_of(meta.get('fps')):
+        return None
     if not meta.get('complete'):   # older caches used a too strict test: check against the video's length
         src = vs.VideoSource(video_path, hardware=False)
         meta['complete'] = _complete(meta['frames'], src, meta['fps'])
@@ -206,6 +234,7 @@ def _process_range(job, stop=None):
     threads = job[6] if len(job) > 6 else 0
     complexity = POSE_MODELS[job[7] if len(job) > 7 else 'full']
     roi = job[8] if len(job) > 8 else None
+    pose_step = job[9] if len(job) > 9 else 1
     cap = open_video(video_path, threads)
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     ok, first = cap.read()
@@ -218,7 +247,7 @@ def _process_range(job, stop=None):
     area = roi_pixels(roi, w, h)
     n_sw = len(boxes)
     light_corners, touch_corners, sizes = ek.switch_geometry(boxes, w, h)
-    times, pose, motion, light, tu, tl = [], [], [], [], [], []
+    times, pose, motion, light, tu, tl, done = [], [], [], [], [], [], []
     frames = _Prefetch(cap, t_start, t_end, scale)
     try:
         with mp.solutions.pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5,
@@ -231,11 +260,15 @@ def _process_range(job, stop=None):
                 if i % MOTION_EVERY == 0:
                     camera.update(frame)
                 motion.append(camera.M.copy())
-                rgb.flags.writeable = False
-                r = model.process(pose_input(frame, rgb, area))
-                p = (landmarks_to_pixels(r.pose_landmarks.landmark, w, h, area)
-                     if r.pose_landmarks else np.full((33, 3), np.nan))
+                if i % pose_step == 0:
+                    rgb.flags.writeable = False
+                    r = model.process(pose_input(frame, rgb, area))
+                    p = (landmarks_to_pixels(r.pose_landmarks.landmark, w, h, area)
+                         if r.pose_landmarks else np.full((33, 3), np.nan))
+                else:
+                    p = np.full((33, 3), np.nan)      # filled in from its neighbours after the pass
                 pose.append(p)
+                done.append(i % pose_step == 0)
                 lv, du, dl = np.zeros(n_sw), np.full(n_sw, np.inf), np.full(n_sw, np.inf)
                 pts = {k: [q for q in p[v, :2] if not np.isnan(q[0])] for k, v in TOUCH_POINTS.items()}
                 for s in range(n_sw):
@@ -256,8 +289,26 @@ def _process_range(job, stop=None):
     np.savez(out_file, times=np.array(times), pose=np.array(pose, np.float32).reshape(-1, 33, 3),
              motion=np.array(motion, np.float32).reshape(-1, 2, 3), light=np.array(light, np.float32).reshape(-1, n_sw),
              touch_upper=np.array(tu, np.float32).reshape(-1, n_sw), touch_lower=np.array(tl, np.float32).reshape(-1, n_sw),
-             decoder=np.array(cap.decoder))
+             pose_done=np.array(done, bool), decoder=np.array(cap.decoder))
     return out_file
+
+
+def pose_step_of(fps):
+    """Every how many frames MediaPipe runs: 1 up to POSE_MAX_FPS, 2 at 100 fps."""
+    return max(1, int(round((fps or 30.0) / POSE_MAX_FPS)))
+
+
+def fill_skipped(pose, done):
+    """Frames MediaPipe skipped (done False): x, y halfway between the frames before and after (where both were
+    found), visibility the lower of the two. pose: (frames, 33, 3)."""
+    pose = np.array(pose, np.float32)
+    idx = np.nonzero(~np.asarray(done, bool))[0]
+    idx = idx[(idx > 0) & (idx < len(pose) - 1)]
+    if len(idx):
+        a, b = pose[idx - 1], pose[idx + 1]
+        pose[idx, :, :2] = (a[:, :, :2] + b[:, :, :2]) / 2
+        pose[idx, :, 2] = np.minimum(a[:, :, 2], b[:, :, 2])
+    return pose
 
 
 def process_video(video_path, boxes, out_dir, progress=None, should_stop=None, workers=None, model='full',
@@ -283,7 +334,8 @@ def process_video(video_path, boxes, out_dir, progress=None, should_stop=None, w
     parts = [os.path.join(out_dir, f'.{stem}_part{k}.npz') for k in range(workers)]
     threads = decoder_threads(workers)
     roi = [round(float(v), 4) for v in roi] if roi else None
-    jobs = [(video_path, boxes, edges[k], edges[k + 1], parts[k], counter, threads, model, roi)
+    step = pose_step_of(fps)
+    jobs = [(video_path, boxes, edges[k], edges[k + 1], parts[k], counter, threads, model, roi, step)
             for k in range(workers)]
     t0 = time.time()
     if workers == 1:
@@ -336,12 +388,13 @@ def process_video(video_path, boxes, out_dir, progress=None, should_stop=None, w
         os.remove(p)
     decoders = sorted({str(c.pop('decoder')) for c in chunks})
     d, seams = join_parts(chunks, fps)
+    d['pose'] = fill_skipped(d['pose'], d.pop('pose_done')) if 'pose_done' in d else d['pose']
     d['light'], d['touch_upper'], d['touch_lower'] = d['light'].T, d['touch_upper'].T, d['touch_lower'].T
     meta = dict(video=os.path.abspath(video_path), video_size=vs.total_size(video_path), fps=fps, size=size,
                 chapters=[os.path.basename(p) for p in src.paths],
                 boxes=boxes, frames=len(d['times']), complete=_complete(len(d['times']), src, fps),
                 seconds=round(time.time() - t0, 1), workers=workers, decoder='+'.join(decoders), seams=seams,
-                pose_model=model, roi=roi)
+                pose_model=model, roi=roi, pose_step=step)
     np.savez_compressed(cache_path(video_path, out_dir), meta=json.dumps(meta), **d)
     d['meta'] = meta
     return d

@@ -21,18 +21,22 @@ import numpy as np
 import extract_kinematics as ek
 
 LED_OF_SWITCH = {1: 'LED6', 2: 'LED2', 3: 'LED3', 4: 'LED4', 5: 'LED5'}
-SHEET = re.compile(r'^\s*([A-Za-z]+)-(RT|LT)-(H|L)(\d+)\s*$', re.I)
+# Sheet names: AL-RT-H1 (subject, side, hand / leg, block) or ayelet-rth-1, Adam-ltl-3, ayelet-rtlshorts1 (a word after
+# the limb marks a variant of that limb's blocks, e.g. the legs again in shorts: matched to a part whose name has it)
+SHEET = re.compile(r'^\s*([A-Za-z]+)-(RT|LT)-?(H|L)([A-Za-z]*?)-?(\d+)\s*$', re.I)
 VIDEO_AGREES_MS = 80        # the video's light-on -> light-off within this of the logged time (after the offset)
 TIMEOUT_MS = 1020           # a video light on at least this long (when the system logged no press) = a timeout
 
 
 def sheet_key(name):
-    """'AL-RT-H1' -> ('AL', 'right', 'upper', 1); None if the name doesn't follow that pattern."""
+    """'AL-RT-H1' -> ('AL', 'right', 'upper', 1, ''); 'ayelet-rtlshorts2' -> ('AYELET', 'right', 'lower', 2,
+    'shorts'); None if the name doesn't follow that pattern."""
     m = SHEET.match(name)
     if not m:
         return None
-    code, side, limb, n = m.groups()
-    return code.upper(), 'right' if side.upper() == 'RT' else 'left', 'upper' if limb.upper() == 'H' else 'lower', int(n)
+    code, side, limb, tag, n = m.groups()
+    return (code.upper(), 'right' if side.upper() == 'RT' else 'left', 'upper' if limb.upper() == 'H' else 'lower',
+            int(n), tag.lower())
 
 
 def read_system_file(path, code):
@@ -61,12 +65,15 @@ def read_system_file(path, code):
     return out
 
 
-def sheet_for(sheets, limb, side, block):
-    """The sheet of one block (by limb, side and the block's number), or None."""
-    for name, sh in sheets.items():
-        k = sheet_key(name)
-        if k and k[1:] == (side, limb, block):
-            return name, sh
+def sheet_for(sheets, limb, side, block, part=''):
+    """The sheet of one block (by limb, side, the block's number and - for a variant such as 'shorts' - the part's
+    name), or (None, None)."""
+    keys = {name: sheet_key(name) for name in sheets}
+    tags = {k[4] for k in keys.values() if k and k[4]}
+    want = next((t for t in tags if t in part.lower()), '')
+    for name, k in keys.items():
+        if k and k[1:] == (side, limb, block, want):
+            return name, sheets[name]
     return None, None
 
 
@@ -123,7 +130,7 @@ def apply_system_times(trials, system, times_ms, fps, delay_s, touch, settings):
         blocks.setdefault(r['block_index'], []).append(r)
     for bi, rows in blocks.items():
         r0 = rows[0]
-        name, sh = sheet_for(sheets, r0['Limb'], r0['Side'], r0['Block'])
+        name, sh = sheet_for(sheets, r0['Limb'], r0['Side'], r0['Block'], r0['Part'])
         if sh is None:
             missing.append(f"{r0['Part']} block {r0['Block']}")
             continue

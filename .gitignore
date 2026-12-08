@@ -13,3 +13,5 @@ __pycache__/
 outputs/
 venv/
 results/
+lab_setups/
+models/

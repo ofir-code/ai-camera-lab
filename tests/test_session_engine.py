@@ -247,3 +247,26 @@ class OneWorker(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DropOutside(unittest.TestCase):
+    """The participant area as a check: a frame whose followed person has the hips outside it is left out."""
+
+    def test_other_person_left_out(self):
+        pose = np.full((3, 33, 3), np.nan, np.float32)
+        pose[:, :, 2] = 0.9
+        pose[0, [23, 24], :2] = [[40, 50], [60, 50]]       # hips at (50, 50) of 100 x 100: inside
+        pose[1, [23, 24], :2] = [[90, 95], [96, 95]]       # hips at (93, 95): outside - the experimenter
+        pose[1, 0, :2] = [93, 20]
+        cache = dict(pose=pose, meta=dict(size=[100, 100]),
+                     touch_upper=np.ones((5, 3), np.float32), touch_lower=np.ones((5, 3), np.float32))
+        self.assertEqual(se.drop_outside(cache, [0.2, 0.2, 0.8, 0.8]), 1)
+        self.assertTrue(np.isnan(cache['pose'][1]).all())
+        self.assertFalse(np.isnan(cache['pose'][0, 23]).any())
+        self.assertTrue(np.isinf(cache['touch_upper'][:, 1]).all())
+        self.assertTrue(np.isfinite(cache['touch_lower'][:, 0]).all())
+        self.assertTrue(np.isnan(cache['pose'][2, :, :2]).all())    # nobody found: stays as it was
+
+    def test_no_area(self):
+        cache = dict(pose=np.zeros((2, 33, 3)), meta=dict(size=[10, 10]))
+        self.assertEqual(se.drop_outside(cache, None), 0)

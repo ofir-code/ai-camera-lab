@@ -98,7 +98,8 @@ def track_3d(pa, pb, raw_a, raw_b, ca, cb):
     all its points, sure or not. A moment is used when both views are sure (unless their points clearly don't
     meet in 3D - one view is on something else), or when both views' points meet in 3D even though MediaPipe was
     unsure (an unusual pose, e.g. a leg on the table, lowers its confidence without moving the point).
-    Returns (X: frames x 3, NaN where not used; how: array of '' / 'sure' / 'agree')."""
+    Returns (X: frames x 3, NaN where not used; how: array of '' / 'sure' / 'agree' / 'disagree' - both views sure
+    but their points don't meet, so one camera is on something else)."""
     n = len(pa)
     X = np.full((n, 3), np.nan)
     how = np.full(n, '', dtype=object)
@@ -115,6 +116,7 @@ def track_3d(pa, pb, raw_a, raw_b, ca, cb):
     X[idx[use]] = Xr[use]
     how[idx[use & sure]] = 'sure'
     how[idx[use & ~sure]] = 'agree'
+    how[idx[~use & sure]] = 'disagree'      # both views sure of a point, but not the same one (another person?)
     return X, how
 
 
@@ -313,6 +315,29 @@ def _grid_neighbors(ids):
     return [(i, j) for i in have for j in (i + 1, i + nx) if j in have and (j != i + 1 or (i + 1) % nx)]
 
 
+def scan_board(srcs, offset_s, times, fps, sizes, detector, sensitive, progress=None, should_stop=None):
+    """Look for the board in both videos at each moment (s on A's clock). Returns per camera {moment index:
+    (corners px, corner ids)}. The videos are released."""
+    seen = [{}, {}]
+    for k, (T, fa, fb) in enumerate(paired_frames(srcs[0], srcs[1], offset_s, times, fps[0], fps[1])):
+        for v, frame in enumerate((fa, fb)):
+            if frame is None:
+                continue
+            small = cv2.resize(frame, None, fx=0.5, fy=0.5) if max(sizes[v]) > 2000 else frame
+            d = detect_board(detector, frame) if detect_board(detector, small) is not None else None
+            if d is None:                                      # small / steep board: full size, sensitive detector
+                d = detect_board(sensitive, frame)
+            if d is not None:
+                seen[v][k] = d
+        if progress and k % 4 == 0:
+            progress((k + 1) / len(times), f'board seen in {len(seen[0])} (A) / {len(seen[1])} (B) frames')
+        if should_stop and should_stop():
+            break
+    for s in srcs:
+        s.release()
+    return seen
+
+
 def calibrate_board(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, start_s=0.0, seconds=60.0,
                     per_second=4.0, progress=None, should_stop=None, lenses=None):
     """Board calibration of two cameras. Returns a dict with the cameras (K, dist, size, R, t in cm), the
@@ -335,23 +360,7 @@ def calibrate_board(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, s
     times = sample_times(srcs[0].total_ms / 1000, srcs[1].total_ms / 1000, offset_s, start_s, seconds, per_second)
     if not len(times):
         raise ValueError('The two videos have no common time in that window - check the offset and the time window.')
-    seen = [{}, {}]                             # per camera: sample index -> (corners, ids)
-    for k, (T, fa, fb) in enumerate(paired_frames(srcs[0], srcs[1], offset_s, times, fps[0], fps[1])):
-        for v, frame in enumerate((fa, fb)):
-            if frame is None:
-                continue
-            small = cv2.resize(frame, None, fx=0.5, fy=0.5) if max(sizes[v]) > 2000 else frame
-            d = detect_board(detector, frame) if detect_board(detector, small) is not None else None
-            if d is None:                                      # small / steep board: full size, sensitive detector
-                d = detect_board(sensitive, frame)
-            if d is not None:
-                seen[v][k] = d
-        if progress and k % 4 == 0:
-            progress((k + 1) / len(times), f'board seen in {len(seen[0])} (A) / {len(seen[1])} (B) frames')
-        if should_stop and should_stop():
-            break
-    for s in srcs:
-        s.release()
+    seen = scan_board(srcs, offset_s, times, fps, sizes, detector, sensitive, progress, should_stop)
     # Views whose corners lie (nearly) on one line - an edge-on board, or one row of corners - can't tell a
     # lens (OpenCV fails on them): leave them out
     for v in range(2):
@@ -539,6 +548,187 @@ def _calibrate_static_board(seen, board_xyz, sizes, offset_s, times, square_mm, 
                 warnings=warnings, ok=False, method='board (one position, shared lens)', focal_px=float(K[0, 0]))
 
 
+# -----------------------------
+# The lab calibration: once, from a recording made for it (fixed cameras)
+# -----------------------------
+LAB_PER_SECOND = 4.0       # moments per second looked at (the whole recording)
+LAB_GRID = (8, 6)          # cells across / down the picture, to judge where the board was seen
+LAB_LENS_VIEWS = 80        # views used for each camera's lens (chosen to cover the whole picture)
+LAB_STEREO_VIEWS = 200     # views seen by both cameras used to place the cameras (spread over the picture)
+LAB_MIN_COVER = 0.6        # share of the picture's cells the board must have been seen in (each camera)
+LAB_MIN_BOTH = 40          # moments both cameras saw the board
+LAB_MAX_LENS_RMS = 1.0     # px
+LAB_MAX_STEREO_RMS = 1.5   # px
+LAB_SQUARE_TOL = 0.01      # the squares' mean size within 1 % of the printed size ...
+LAB_VIEW_TOL = 0.03        # ... and 95 % of the views' own mean within 3 %
+
+
+def _cells(corners, size, grid=LAB_GRID):
+    """The picture cells (col, row) that a view's corners fall in."""
+    gx = np.clip((corners[:, 0] / size[0] * grid[0]).astype(int), 0, grid[0] - 1)
+    gy = np.clip((corners[:, 1] / size[1] * grid[1]).astype(int), 0, grid[1] - 1)
+    return set(zip(gx.tolist(), gy.tolist()))
+
+
+def pick_views(views, size, n, grid=LAB_GRID):
+    """Up to n view keys chosen to cover the picture: each next view is the one that adds the most corners in
+    cells seen least so far (edges and corners of the picture matter most for a lens); then the rest spread over
+    time. views: {key: (corners, ids)}."""
+    keys = sorted(views)
+    if len(keys) <= n:
+        return keys
+    count = np.zeros(grid[::-1], int)
+    cells = {k: _cells(views[k][0], size, grid) for k in keys}
+    chosen, left = [], set(keys)
+    while len(chosen) < n and left:
+        best = max(left, key=lambda k: sum(1.0 / (1 + count[r, c]) for c, r in cells[k]))
+        gain = sum(1.0 / (1 + count[r, c]) for c, r in cells[best])
+        if gain < 0.5:
+            break
+        chosen.append(best)
+        left.discard(best)
+        for c, r in cells[best]:
+            count[r, c] += 1
+    rest = sorted(left)
+    need = n - len(chosen)
+    if need > 0 and rest:
+        chosen += [rest[i] for i in np.linspace(0, len(rest) - 1, min(need, len(rest))).astype(int)]
+    return sorted(set(chosen))
+
+
+def coverage(views, size, grid=LAB_GRID):
+    """Share of the picture's cells in which the board was seen at least once."""
+    seen = set()
+    for c, _ in views.values():
+        seen |= _cells(c, size, grid)
+    return len(seen) / float(grid[0] * grid[1])
+
+
+def calibrate_lab(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, per_second=LAB_PER_SECOND,
+                  progress=None, should_stop=None, start_s=0.0, seconds=None):
+    """The lab's 3D model, made once from a recording for it (the board carried through the whole room and
+    held close to each camera, cameras fixed): each camera's own lens (focal length, centre, distortion) from
+    board views chosen to cover its whole picture, then where camera B is from every moment both cameras saw
+    the board, all over the work area. Checked by measuring the board's squares in 3D at every place it was
+    seen. Returns a dict like calibrate_board's, plus coverage, the views used and per-view square sizes."""
+    board, detector = make_board()
+    sensitive = make_sensitive_detector(board)
+    board_xyz = board.getChessboardCorners().reshape(-1, 3) * (square_mm / BOARD_SQUARE_MM)
+    srcs = [vs.VideoSource(video_a, hardware=True), vs.VideoSource(video_b, hardware=True)]
+    fps = [s.get(cv2.CAP_PROP_FPS) or 30 for s in srcs]
+    sizes = [(int(s.get(cv2.CAP_PROP_FRAME_WIDTH)), int(s.get(cv2.CAP_PROP_FRAME_HEIGHT))) for s in srcs]
+    warnings = []
+    if sizes[0] != sizes[1] or abs(fps[0] - fps[1]) > 0.01:
+        warnings.append('The two cameras recorded with different resolution / frame rate - use the same settings.')
+    times = sample_times(srcs[0].total_ms / 1000, srcs[1].total_ms / 1000, offset_s, start_s, seconds, per_second)
+    if not len(times):
+        raise ValueError('The two videos have no common time - check that both cameras recorded at once.')
+    seen = scan_board(srcs, offset_s, times, fps, sizes, detector, sensitive,
+                      (lambda f, t: progress(0.85 * f, t)) if progress else None, should_stop)
+    if should_stop and should_stop():
+        return None
+    for v in range(2):
+        seen[v] = {k: d for k, d in seen[v].items() if _spread_view(board_xyz[d[1]]) and len(d[1]) >= 8}
+        if len(seen[v]) < 20:
+            raise ValueError(f'The board was found in only {len(seen[v])} moments of camera {"AB"[v]} - need 20+ '
+                             '(carry it slowly through the whole view, and hold it close to the camera too).')
+    cover = [coverage(seen[v], sizes[v]) for v in range(2)]
+
+    # 1. each camera's lens, from views spread over its whole picture
+    if progress:
+        progress(0.87, 'fitting each camera\'s lens')
+    cams, lens_rms, used, dropped = [], [], [], 0
+    for v in range(2):
+        keys = pick_views(seen[v], sizes[v], LAB_LENS_VIEWS)
+        obj = [board_xyz[seen[v][k][1]].astype(np.float32) for k in keys]
+        img = [seen[v][k][0].astype(np.float32) for k in keys]
+        rms, K, dist, bad = _robust_fit(lambda o, i: cv2.calibrateCameraExtended(
+            o, i, sizes[v], None, None, flags=cv2.CALIB_FIX_K3), obj, img)
+        for i in bad:
+            seen[v].pop(keys[i], None)
+        dropped += len(bad)
+        cams.append(dict(K=K, dist=dist, size=sizes[v]))
+        lens_rms.append(float(rms))
+        used.append(len(keys) - len(bad))
+
+    # 2. where camera B is: the moments both saw the board, spread over camera A's picture
+    if progress:
+        progress(0.93, 'placing the cameras')
+    both = {}
+    for k in set(seen[0]) & set(seen[1]):
+        in_a, in_b = dict(zip(seen[0][k][1], seen[0][k][0])), dict(zip(seen[1][k][1], seen[1][k][0]))
+        common = sorted(set(in_a) & set(in_b))
+        if len(common) >= 8 and _spread_view(board_xyz[common]):
+            both[k] = (np.float32([in_a[i] for i in common]), np.float32([in_b[i] for i in common]), common)
+    if len(both) < 5:
+        raise ValueError(f'Both cameras saw the board at the same moment only {len(both)} times - carry it where '
+                         'both cameras see it (over the table, the chair, the bed, the feet area).')
+    keys = pick_views({k: (v[0], v[2]) for k, v in both.items()}, sizes[0], LAB_STEREO_VIEWS)
+    obj_s = [board_xyz[both[k][2]].astype(np.float32) for k in keys]
+    img_a, img_b, common_ids = [both[k][0] for k in keys], [both[k][1] for k in keys], [both[k][2] for k in keys]
+
+    def stereo(o, ab):
+        r = cv2.stereoCalibrateExtended(o, [x[0] for x in ab], [x[1] for x in ab], cams[0]['K'], cams[0]['dist'],
+                                        cams[1]['K'], cams[1]['dist'], sizes[0], np.eye(3), np.zeros((3, 1)),
+                                        flags=cv2.CALIB_FIX_INTRINSIC)
+        return r[0], r[5], r[6], r[-1].max(axis=1)
+    rms, R, t, bad = _robust_fit(stereo, obj_s, list(zip(img_a, img_b)), errors_last=True)
+    for i in sorted(bad, reverse=True):
+        del obj_s[i], img_a[i], img_b[i], common_ids[i]
+    dropped += len(bad)
+    if not np.isfinite(rms) or not np.all(np.isfinite(t)):
+        raise ValueError('The two cameras could not be placed from the board views - record the board again.')
+    t = np.asarray(t).ravel()
+
+    # 3. check: the board's squares measured in 3D, view by view (all over the work area)
+    sq, reproj, view_mm, centres = [], [], [], []
+    for pa, pb, ids in zip(img_a, img_b, common_ids):
+        X = triangulate_px(pa, pb, cams[0]['K'], cams[1]['K'], R, t, cams[0]['dist'], cams[1]['dist'])
+        pos = dict(zip(ids, X))
+        d = [np.linalg.norm(pos[i] - pos[j]) for i, j in _grid_neighbors(ids)]
+        sq += d
+        if d:
+            view_mm.append(float(np.mean(d)))
+            centres.append((X.mean(axis=0) / 10).round(1).tolist())
+        reproj += list(np.linalg.norm(project(X, cams[0]['K'], cams[0]['dist'], np.eye(3), np.zeros(3)) - pa, axis=1))
+        reproj += list(np.linalg.norm(project(X, cams[1]['K'], cams[1]['dist'], R, t) - pb, axis=1))
+    sq, view_mm = np.array(sq), np.array(view_mm)
+    p5, p95 = (np.percentile(view_mm, [2.5, 97.5]) if len(view_mm) else (np.nan, np.nan))
+    res = dict(cameras=cams, R=R, t_cm=t / 10, frames_a=len(seen[0]), frames_b=len(seen[1]), frames_both=len(obj_s),
+               lens_rms_px=lens_rms, lens_views=used, stereo_rms_px=float(rms),
+               distance_cm=float(np.linalg.norm(t) / 10), square_mm=float(square_mm),
+               square_mean_mm=float(sq.mean()), square_sd_mm=float(sq.std()),
+               square_views_mm=[float(p5), float(p95)], reprojection_px=float(np.mean(reproj)),
+               coverage=[round(c, 3) for c in cover], offset_s=float(offset_s),
+               sample_window_s=[float(times[0]), float(times[-1])], board_centres_cm=centres,
+               view_square_mm=[round(x, 2) for x in view_mm.tolist()])
+    for v in range(2):
+        if cover[v] < LAB_MIN_COVER:
+            warnings.append(f'Camera {"AB"[v]}: the board was seen in only {100 * cover[v]:.0f}% of its picture '
+                            f'(need {100 * LAB_MIN_COVER:.0f}%) - also hold it near the edges and corners of that '
+                            'camera\'s view, and close to it.')
+        if lens_rms[v] > LAB_MAX_LENS_RMS:
+            warnings.append(f'Camera {"AB"[v]}: lens fit error {lens_rms[v]:.2f} px (> {LAB_MAX_LENS_RMS} px) - '
+                            'blurred views? move the board slowly.')
+    if len(obj_s) < LAB_MIN_BOTH:
+        warnings.append(f'Both cameras saw the board together in only {len(obj_s)} moments (need {LAB_MIN_BOTH}).')
+    if rms > LAB_MAX_STEREO_RMS:
+        warnings.append(f'Stereo fit error {rms:.2f} px (> {LAB_MAX_STEREO_RMS} px) - the two videos may be paired '
+                        'wrongly in time (check the timecodes), or the board bends.')
+    if abs(res['square_mean_mm'] - square_mm) > LAB_SQUARE_TOL * square_mm:
+        warnings.append(f"The squares measure {res['square_mean_mm']:.2f} mm in 3D instead of {square_mm:.2f} mm "
+                        '(is the entered square size right?).')
+    if len(view_mm) and (p5 < square_mm * (1 - LAB_VIEW_TOL) or p95 > square_mm * (1 + LAB_VIEW_TOL)):
+        warnings.append(f'In some places the squares measure {p5:.1f}-{p95:.1f} mm (more than '
+                        f'{100 * LAB_VIEW_TOL:.0f}% off) - the 3D model is less exact there.')
+    if dropped:
+        res['views_dropped'] = dropped
+    res['warnings'] = warnings
+    res['ok'] = not warnings
+    res['method'] = 'lab calibration (board recording, each camera\'s own lens)'
+    return res
+
+
 def save_board_calibration(path, res, video_a, video_b):
     """Save a board calibration result to a .json file (the cameras plus the quality numbers and warnings).
 
@@ -552,7 +742,9 @@ def save_board_calibration(path, res, video_a, video_b):
                       serial_a=vs.camera_serial(video_a), serial_b=vs.camera_serial(video_b),
                       **{k: res[k] for k in ('frames_a', 'frames_b', 'frames_both', 'lens_rms_px', 'stereo_rms_px',
                                              'distance_cm', 'square_mm', 'square_mean_mm', 'square_sd_mm',
-                                             'reprojection_px', 'offset_s', 'sample_window_s', 'warnings')}))
+                                             'reprojection_px', 'offset_s', 'sample_window_s', 'warnings')},
+                      **{k: res[k] for k in ('lens_views', 'coverage', 'square_views_mm', 'board_centres_cm',
+                                             'view_square_mm', 'views_dropped') if k in res}))
 
 
 def board_report(res):
@@ -571,6 +763,12 @@ def board_report(res):
              f"Cameras are {res['distance_cm']:.1f} cm apart.",
              f"Check: squares measure {res['square_mean_mm']:.2f} ± {res['square_sd_mm']:.2f} mm "
              f"(entered {res['square_mm']:.1f} mm); mean reprojection error {res['reprojection_px']:.2f} px."]
+    if res.get('coverage'):
+        lines.insert(2, f"Board seen over {100 * res['coverage'][0]:.0f}% of camera A's picture and "
+                        f"{100 * res['coverage'][1]:.0f}% of camera B's.")
+    if res.get('square_views_mm'):
+        lines.append(f"Everywhere it was seen, the squares measure {res['square_views_mm'][0]:.1f}-"
+                     f"{res['square_views_mm'][1]:.1f} mm (95% of the places).")
     lines.append('PASS' if res['ok'] else 'WARNING:\n  ' + '\n  '.join(res['warnings']))
     return '\n'.join(lines)
 

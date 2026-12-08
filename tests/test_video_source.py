@@ -146,5 +146,27 @@ class SoftwareFallback(unittest.TestCase):
         self.assertEqual(calls, [True])
 
 
+
+class GoProSettings(unittest.TestCase):
+    def test_parse(self):
+        import struct
+        def tag(key, typ, payload):
+            size = len(payload)
+            pad = b'\x00' * (-size % 4)
+            return key + typ + bytes([size]) + struct.pack('>H', 1) + payload + pad
+        data = (b'junk' + tag(b'EISE', b'c', b'Y') + tag(b'EISA', b'c', b'HS EIS') + tag(b'VFOV', b'c', b'L')
+                + tag(b'ZFOV', b'f', struct.pack('>f', 100.5285)))
+        got = vs.parse_gopro_settings(data)
+        self.assertEqual(got, dict(stabilization=True, stabilization_mode='HS EIS', lens='Linear', fov_deg=100.53))
+        self.assertEqual(vs.parse_gopro_settings(tag(b'EISE', b'c', b'N'))['stabilization'], False)
+        self.assertEqual(vs.parse_gopro_settings(b'nothing here'), {})
+
+    def test_notes(self):
+        notes = vs.camera_notes({'fps': 100.0}, None, dict(stabilization=True, lens='Wide'))
+        self.assertTrue(any('Stabilization is ON' in n for n in notes))
+        self.assertTrue(any('Linear' in n for n in notes))
+        self.assertEqual(vs.camera_notes({'fps': 100.0}, None, dict(stabilization=False, lens='Linear')), [])
+
+
 if __name__ == '__main__':
     unittest.main()

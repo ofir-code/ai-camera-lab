@@ -272,3 +272,109 @@ class TestRun(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestLearnMissingLeds(unittest.TestCase):
+    """The second LED round learns a camera's missing switch from the lights the analysis found (other camera)."""
+
+    def test_learns_missing_switch_from_other_camera(self):
+        import led_spots as ls
+        boxes = [[0.1, 0.1, 0.2, 0.2]] * 3
+        st = dict(subject='x', session='d1', cam_a='a.mp4', cam_b='b.mp4', boxes_a=boxes, boxes_b=boxes)
+        spot = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=30.0)
+        times = np.arange(100.0)
+        stored = {'a': (times, np.zeros((3, 100), np.float32), {1: spot, 2: None, 3: spot}),
+                  'b': (times, np.zeros((3, 100), np.float32), {1: spot, 2: spot, 3: spot})}
+        ons = list(range(10, 10 + 10 * ls.LEARN_MIN_EVENTS, 10))
+        trials = [dict(Target=2, on_frame=f, Light_source='video') for f in ons]
+        trials += [dict(Target=2, on_frame=50, Light_source='timing')]
+
+        class FakeSession:
+            def __init__(self, st, use_leds=True):
+                self.idx = {'a': np.arange(100) + 1, 'b': np.arange(100) + 1}
+                self.cams = {c: dict(meta=dict(fps=50.0)) for c in 'ab'}
+
+            def analyze(self):
+                return dict(trials=trials)
+
+        learned, saved = {}, {}
+
+        def learn(video, bx, on, progress=None, should_stop=None):
+            learned[video] = on
+            return {1: None, 2: dict(spot, jump=20.0), 3: None}
+
+        sig = np.zeros((3, 100), np.float32)
+        for f in [x + 1 for x in ons]:                       # switch 2's light shows at every light-on (50 fps:
+            sig[1, f + 1:f + 3] = 15.0                        # 20-40 ms after it) - 15 >= 0.4 * 20
+        with mock.patch.object(pl.sa, 'Session', FakeSession), \
+                mock.patch.object(ls, 'load_leds', lambda v, o, b: stored[v[0]]), \
+                mock.patch.object(ls, 'learn_spots', learn), \
+                mock.patch.object(ls, 'led_signal', lambda *a, **k: (times, sig.copy())), \
+                mock.patch.object(ls, 'save_leds', lambda v, o, b, sp, t, s: saved.update({v: (sp, s)})):
+            details = pl.learn_missing_leds(st, lambda f, t: None, lambda: False, '/nowhere')
+        self.assertEqual(list(learned), ['a.mp4'])            # camera B had all its LEDs
+        self.assertEqual(learned['a.mp4'], {2: [x + 1 for x in ons]})   # timing lights left out
+        spots, signal = saved['a.mp4']
+        self.assertEqual(spots[2]['jump'], 20.0)
+        self.assertEqual(signal[1, 12], 15.0)
+        self.assertIn('switch(es) 2', details[0])
+
+    def test_flat_signal_not_kept(self):
+        import led_spots as ls
+        boxes = [[0.1, 0.1, 0.2, 0.2]] * 2
+        st = dict(subject='x', session='d1', cam_a='a.mp4', cam_b='b.mp4', boxes_a=boxes, boxes_b=boxes)
+        spot = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=30.0)
+        times = np.arange(50.0)
+        stored = {'a': (times, np.zeros((2, 50), np.float32), {1: spot, 2: None}),
+                  'b': (times, np.zeros((2, 50), np.float32), {1: spot, 2: spot})}
+
+        class FakeSession:
+            def __init__(self, st, use_leds=True):
+                self.idx = {'a': np.arange(50) + 1, 'b': np.arange(50) + 1}
+                self.cams = {c: dict(meta=dict(fps=50.0)) for c in 'ab'}
+
+            def analyze(self):
+                return dict(trials=[dict(Target=2, on_frame=f, Light_source='video') for f in range(10)])
+
+        saved = {}
+        with mock.patch.object(pl.sa, 'Session', FakeSession), \
+                mock.patch.object(ls, 'load_leds', lambda v, o, b: stored[v[0]]), \
+                mock.patch.object(ls, 'learn_spots', lambda *a, **k: {1: None, 2: dict(spot)}), \
+                mock.patch.object(ls, 'led_signal', lambda *a, **k: (times, np.zeros((2, 50), np.float32))), \
+                mock.patch.object(ls, 'save_leds', lambda *a: saved.update(x=a)):
+            self.assertEqual(pl.learn_missing_leds(st, lambda f, t: None, lambda: False, '/nowhere'), [])
+        self.assertEqual(saved, {})
+
+
+class TestLearnMissingLedsHidden(unittest.TestCase):
+    def test_spot_missing_lights_not_kept(self):
+        """A spot that shows only some of the known lights (hidden by the foot at times) is not kept."""
+        import led_spots as ls
+        boxes = [[0.1, 0.1, 0.2, 0.2]] * 2
+        st = dict(subject='x', session='d1', cam_a='a.mp4', cam_b='b.mp4', boxes_a=boxes, boxes_b=boxes)
+        spot = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=20.0)
+        times = np.arange(200.0)
+        stored = {'a': (times, np.zeros((2, 200), np.float32), {1: spot, 2: None}),
+                  'b': (times, np.zeros((2, 200), np.float32), {1: spot, 2: spot})}
+        events = list(range(10, 190, 10))
+
+        class FakeSession:
+            def __init__(self, st, use_leds=True):
+                self.idx = {'a': np.arange(200), 'b': np.arange(200)}
+                self.cams = {c: dict(meta=dict(fps=50.0)) for c in 'ab'}
+
+            def analyze(self):
+                return dict(trials=[dict(Target=2, on_frame=f, Light_source='video') for f in events])
+
+        sig = np.zeros((2, 200), np.float32)
+        for f in events[:len(events) // 2]:                  # seen at only half of the lights
+            sig[1, f + 1:f + 3] = 15.0
+        saved = {}
+        with mock.patch.object(pl.sa, 'Session', FakeSession), \
+                mock.patch.object(ls, 'load_leds', lambda v, o, b: stored[v[0]]), \
+                mock.patch.object(ls, 'learn_spots', lambda *a, **k: {1: None, 2: dict(spot)}), \
+                mock.patch.object(ls, 'led_signal', lambda *a, **k: (times, sig.copy())), \
+                mock.patch.object(ls, 'save_leds', lambda *a: saved.update(x=a)):
+            details = pl.learn_missing_leds(st, lambda f, t: None, lambda: False, '/nowhere')
+        self.assertEqual(saved, {})
+        self.assertIn('50%', details[0])

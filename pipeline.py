@@ -29,6 +29,7 @@ from dataclasses import asdict
 
 import experiment_design as ed
 import session_analysis as sa
+import trial_measures as tm
 
 DAYS = ('d1', 'd2')
 DAY_NAMES = {'d1': 'Day 1', 'd2': 'Day 2 (re-test)'}
@@ -77,11 +78,12 @@ def check_id(pid):
     return pid
 
 
-def new_participant(pid, design=None, settings=None, square_mm=None, results_dir=None, pose_model=None):
+def new_participant(pid, design=None, settings=None, square_mm=None, results_dir=None, pose_model=None, setup=None):
     """Create a participant (results/<id>/participant.json). Raises ValueError if the id is taken or not valid.
 
     Inputs: pid - the id (e.g. 'S01'); design - dict like DESIGN_DEFAULT; settings - experiment_design.Settings
-    as a dict (None = the defaults); square_mm - the calibration board's square size (None = the standard board).
+    as a dict (None = the defaults); square_mm - the calibration board's square size (None = the standard board);
+    setup - the lab setup its days use (lab_setup; None = each day is calibrated from its own videos).
     Returns: the participant dict.
     """
     import calibrate_cameras as cc
@@ -90,7 +92,7 @@ def new_participant(pid, design=None, settings=None, square_mm=None, results_dir
         raise ValueError(f'Participant {pid} already exists.')
     p = dict(id=pid, design=dict(DESIGN_DEFAULT, **(design or {})),
              settings=settings or asdict(ed.Settings()), square_mm=square_mm or cc.BOARD_SQUARE_MM,
-             pose_model=pose_model or POSE_MODEL_DEFAULT, created=_now())
+             pose_model=pose_model or POSE_MODEL_DEFAULT, setup=setup or '', created=_now())
     save_participant(p, results_dir)
     return p
 
@@ -115,6 +117,7 @@ def load_participant(pid, results_dir=None):
         p.setdefault('settings', asdict(ed.Settings()))
         p.setdefault('square_mm', 38.0)
         p.setdefault('pose_model', 'full')
+        p.setdefault('setup', '')
         p['id'] = pid
         return p
     for day in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
@@ -142,7 +145,7 @@ def list_participants(results_dir=None):
     return out
 
 
-def update_participant(p, design=None, settings=None, square_mm=None, results_dir=None, pose_model=None):
+def update_participant(p, design=None, settings=None, square_mm=None, results_dir=None, pose_model=None, setup=None):
     """Change a participant's design / settings / board size; the days' steps that use them become to-do.
 
     Returns: the updated participant dict."""
@@ -159,10 +162,19 @@ def update_participant(p, design=None, settings=None, square_mm=None, results_di
     if pose_model is not None and pose_model != p.get('pose_model', 'full'):
         p['pose_model'] = pose_model
         changed.add('processing')
+    new_setup = setup is not None and setup != p.get('setup', '')
+    if new_setup:
+        p['setup'] = setup
     save_participant(p, results_dir)
     for day in DAYS:
         if day_exists(p['id'], day, results_dir):
             st = load_day(p['id'], day, results_dir)
+            if new_setup:
+                st['setup'] = setup
+                st['calibration_source'] = 'setup' if setup else 'auto'
+                st.pop('setup_cameras', None)
+                st.pop('setup_spots', None)
+                mark_todo(st, 'calibration')
             for step in changed:
                 if step == 'calibration' and st.get('calibration_source') == 'file':
                     continue
@@ -195,6 +207,8 @@ def new_day_state(p, day):
     st.update(steps={s: _status(STATUS_TODO) for s in STEPS}, offset_source='timecode', calibration_source='auto',
               calib=dict(start_s=None, seconds=None), scan_custom=False, video_notes={})
     _apply_participant(st, p)
+    if p.get('setup'):
+        st['setup'], st['calibration_source'] = p['setup'], 'setup'
     return st
 
 
@@ -288,7 +302,10 @@ def set_videos(pid, day, cam_a, cam_b=None, results_dir=None):
     if (paths[0], paths[1]) != (st['cam_a'], st.get('cam_b') or ''):
         st['cam_a'], st['cam_b'] = paths
         st.update(boxes_a=None, boxes_b=None, roi_a=None, roi_b=None, offset_s=0.0, offset_source='timecode', calibration='',
-                  calibration_source='auto', parts_override=None, touse_override={}, video_notes={})
+                  calibration_source='setup' if p.get('setup') else 'auto', setup=p.get('setup') or '',
+                  parts_override=None, touse_override={}, video_notes={})
+        st.pop('setup_cameras', None)
+        st.pop('setup_spots', None)
         mark_todo(st, 'videos')
     _apply_participant(st, p)
     save_day(st, results_dir)
@@ -406,14 +423,20 @@ def step_videos(st, progress, should_stop):
                 f'{codec}, {length:.1f} min' + (f', {len(src.paths)} chapters' if len(src.paths) > 1 else ''))
         details.append(line)
         warn = src.check() + timecode.chapter_gaps(path)
-        hints = vs.camera_notes(ch, fmt)
+        settings = vs.gopro_settings(src.paths[0])
+        hints = vs.camera_notes(ch, fmt, settings)
         notes[c] = dict(minutes=round(length, 2), fps=ch['fps'], size=[ch['width'], ch['height']],
-                        chapters=[os.path.basename(x) for x in src.paths], warnings=warn, hints=hints)
+                        chapters=[os.path.basename(x) for x in src.paths], warnings=warn, hints=hints,
+                        settings=settings)
         for w in warn:
             details.append(f'  ! {w}')
             status = STATUS_WARN
         for h in hints:
-            details.append(f'  - {h}')
+            if h.startswith('!'):
+                details.append(f'  {h}')
+                status = STATUS_WARN
+            else:
+                details.append(f'  - {h}')
         src.release()
     st['video_notes'] = notes
     progress(0.5, 'timecodes')
@@ -452,6 +475,31 @@ def step_videos(st, progress, should_stop):
 
 
 def step_calibration(st, progress, should_stop, results_dir=None):
+    """The lab setup's calibration after checking that the cameras did not move (lab_setup), else: find the board
+    in both videos and compute the cameras (or check the chosen calibration file)."""
+    if st.get('calibration_source') == 'setup' and st.get('setup') and st.get('cam_b'):
+        import lab_setup
+        progress(0.0, 'checking the cameras against the lab setup')
+        before = [st.get(k) for k in ('boxes_a', 'boxes_b')], [st.get(k) for k in ('roi_a', 'roi_b')]
+        state, lines = lab_setup.apply_setup(st, results_dir)
+        if [st.get(k) for k in ('boxes_a', 'boxes_b')] != before[0]:
+            mark_todo(st, 'switches')              # other switch boxes: processed again
+        elif [st.get(k) for k in ('roi_a', 'roi_b')] != before[1]:
+            mark_todo(st, 'analysis')              # other participant area: only the analysis changes
+        name = st['setup']
+        if state == 'ok':
+            return STATUS_OK, f'Lab setup "{name}": the cameras did not move - its calibration is used.', lines
+        if state == 'warn':
+            return (STATUS_WARN, f'Lab setup "{name}": a camera moved a little - the switches and LEDs follow it; '
+                    'its calibration is used. Fix the camera mounts if this keeps happening.', lines)
+        raise ValueError(f'A camera moved since the lab setup "{name}" (or its settings changed), so the lab\'s 3D '
+                         'model does not fit this day:\n  ' + '\n  '.join(lines) + '\nPut the camera back as it was, '
+                         'or record a new lab calibration. (To calibrate this one day from its own board views '
+                         'instead, choose "Find the board in the session videos" on the Calibration page.)')
+    return _calibrate_from_videos(st, progress, should_stop, results_dir)
+
+
+def _calibrate_from_videos(st, progress, should_stop, results_dir=None):
     """Find the board in both videos and compute the cameras (or check the chosen calibration file)."""
     import calibrate_cameras as cc
     if not st.get('cam_b'):
@@ -628,6 +676,9 @@ def step_switches(st, progress, should_stop):
                else list(SWITCH_WINDOWS))
     details, missing = [], []
     for i, c in enumerate(cams):
+        if c in (st.get('setup_cameras') or []) and st.get(f'boxes_{c}'):
+            details.append(f'Camera {c.upper()}: switches from the lab setup "{st.get("setup")}".')
+            continue
         best = []
         for k, (start, minutes) in enumerate(windows):
             boxes = _scan_switches(st[f'cam_{c}'], start, minutes,
@@ -644,6 +695,8 @@ def step_switches(st, progress, should_stop):
     if missing:
         raise ValueError(f'Not all switches were found ({"; ".join(missing)}). Draw the missing switch(es) on the '
                          'Switches page, or set the minutes where the lights turn on and run it again.')
+    if all(c in (st.get('setup_cameras') or []) for c in cams):
+        return STATUS_OK, f'{ek.N_SWITCHES} switches from the lab setup "{st.get("setup")}".', details
     return STATUS_OK, f'{ek.N_SWITCHES} switches found in ' + ' and '.join(f'camera {c.upper()}' for c in cams) + \
         '. Check the numbering: 1-5 from the subject\'s RIGHT to LEFT.', details
 
@@ -658,18 +711,17 @@ def step_processing(st, progress, should_stop, results_dir=None):
         path, boxes = st[f'cam_{c}'], st.get(f'boxes_{c}')
         if not boxes:
             raise ValueError(f'Camera {c.upper()} has no switches marked.')
-        model, roi = st.get('pose_model', 'full'), st.get(f'roi_{c}')
-        cache = se.load_cache(path, out, boxes, model, roi)
+        model = st.get('pose_model', 'full')
+        cache = se.load_cache(path, out, boxes, model, None)        # whole picture (the area is checked later)
         if cache is None or not cache['meta'].get('complete'):
             t0 = time.time()
-            cache = se.process_video(path, boxes, out, should_stop=should_stop, model=model, roi=roi,
+            cache = se.process_video(path, boxes, out, should_stop=should_stop, model=model,
                                      progress=lambda n, tot, left, i=i: progress(
                                          (i + n / max(tot, 1)) / len(cams),
                                          f'camera {c.upper()}' + (f', {left / 60:.0f} min left' if left else '')))
             if should_stop():
                 raise Stopped()
-            details.append(f'Camera {c.upper()}: {cache["meta"]["frames"]} frames in {(time.time() - t0) / 60:.1f} min'
-                           + (' (MediaPipe only in the participant area).' if roi else '.'))
+            details.append(f'Camera {c.upper()}: {cache["meta"]["frames"]} frames in {(time.time() - t0) / 60:.1f} min.')
         else:
             details.append(f'Camera {c.upper()}: {cache["meta"]["frames"]} frames (processed before).')
         gaps = [x for x in cache['meta'].get('seams') or [] if x.get('missing')]
@@ -677,8 +729,163 @@ def step_processing(st, progress, should_stop, results_dir=None):
             details.append(f'! Camera {c.upper()}: frames missing where the parallel parts meet ({len(gaps)} places) '
                            '- run with LAB_WORKERS=1 to avoid it.')
             status = STATUS_WARN
-    details += check_sync(st)
+    sync = check_sync(st)
+    details += sync
+    details += learn_leds(st, progress, should_stop, results_dir)
+    if any(x.startswith('Sync not checked') for x in sync):
+        details += [x + ' (with the learned LED pixels)' if x.startswith('Videos lined up') else x
+                    for x in check_sync(st) if not x.startswith('Sync not checked')]
     return status, f'Every frame processed ({st.get("pose_model", "full")} pose model).', details
+
+
+def learn_leds(st, progress, should_stop, results_dir=None):
+    """After processing: learn each switch's LED pixels in each camera from a first analysis of this session, and
+    measure the light of only those pixels in every frame (led_spots). The analysis then uses that signal for the
+    switches whose LED was found. Kept until the videos or the switch boxes change. Then a second round learns
+    the LEDs a camera missed from the lights the other camera's LEDs found. Returns detail lines."""
+    details = _learn_leds_first(st, lambda f, t: progress(0.75 * f, t), should_stop, results_dir)
+    if details == ['LED pixels learned before.']:
+        return details
+    return details + learn_missing_leds(st, lambda f, t: progress(0.75 + 0.25 * f, t), should_stop, results_dir)
+
+
+def learn_missing_leds(st, progress, should_stop, results_dir=None):
+    """Second LED round: for each switch whose LED one camera did not find (its colour changed too little, or the
+    first light measure found too few lights to learn from), learn its pixels from the light-ons of an analysis
+    that uses the LEDs already learned - mostly the other camera's. The moments are then known exactly, so any
+    pixels that change at those moments are found, whatever their colour. Kept only if their signal shows the
+    light over the whole video (check_spots). Returns detail lines."""
+    import led_spots as ls
+    out = day_dir(st['subject'], st['session'], results_dir)
+    cams = [c for c in cameras_of(st) if st.get(f'boxes_{c}')]
+    have = {c: ls.load_leds(st[f'cam_{c}'], out, st[f'boxes_{c}']) for c in cams}
+    miss = {c: [k for k in range(1, len(st[f'boxes_{c}']) + 1) if not have[c][2].get(k)]
+            for c in cams if have[c] is not None}
+    miss = {c: m for c, m in miss.items() if m}
+    if len(cams) < 2 or not miss:
+        return []
+    s = sa.Session(st)
+    res = s.analyze()
+    details = []
+    for i, c in enumerate(miss):
+        if c not in s.idx:
+            continue
+        on, by_part = {}, {}
+        for r in res['trials']:
+            if r.get('on_frame') is not None and r['Target'] in miss[c] and \
+                    str(r.get('Light_source', '')).startswith('video') and s.idx[c][r['on_frame']] > 0:
+                on.setdefault(r['Target'], []).append(int(s.idx[c][r['on_frame']]))
+                by_part.setdefault(r['Target'], {}).setdefault(r.get('Part'), []).append(int(s.idx[c][r['on_frame']]))
+        on = {k: v for k, v in on.items() if len(v) >= ls.LEARN_MIN_EVENTS}
+        if not on:
+            continue
+        prog = lambda f, text, i=i: progress((i + f) / len(miss), f'camera {c.upper()}: {text}')
+        spots = ls.learn_spots(st[f'cam_{c}'], st[f'boxes_{c}'], on,
+                               lambda f: prog(0.3 * f, 'finding the LEDs it missed'), should_stop)
+        if spots is None:
+            raise Stopped()
+        new = {k: v for k, v in spots.items() if k in on and v}
+        if not new:
+            continue
+        sig = ls.led_signal(st[f'cam_{c}'], new, len(st[f'boxes_{c}']), os.cpu_count() or 2,
+                            lambda f: prog(0.3 + 0.7 * f, 'measuring the LEDs it missed'), should_stop)
+        if sig is None:
+            raise Stopped()
+        ls.check_spots(new, sig[1])
+        weak = ls.check_events(new, sig[1], {k: v for k, v in by_part.items() if k in new}, s.cams[c]['meta']['fps'])
+        new = {k: v for k, v in new.items() if v}
+        if weak:
+            details.append(f'Camera {c.upper()}: the pixels found for switch(es) {", ".join(map(str, sorted(weak)))} '
+                           f'showed only {", ".join(f"{100 * x:.0f}%" for _, x in sorted(weak.items()))} of the lights '
+                           'the other camera saw in a part of the session (hidden by the hand / foot there) - the '
+                           'first light measure is kept there.')
+        times, signal, old = have[c]
+        if not new or len(sig[0]) != signal.shape[1]:
+            continue
+        signal = np.array(signal, np.float32)
+        for k, v in new.items():
+            signal[k - 1] = sig[1][k - 1]
+            old[k] = v
+        ls.save_leds(st[f'cam_{c}'], out, st[f'boxes_{c}'], old, times, signal)
+        details.append(f'Camera {c.upper()}: LED pixels for switch(es) {", ".join(map(str, sorted(new)))} learned '
+                       'from the lights seen in the other camera.')
+    return details
+
+
+def _learn_leds_first(st, progress, should_stop, results_dir=None):
+    import led_spots as ls
+    out = day_dir(st['subject'], st['session'], results_dir)
+    cams = [c for c in cameras_of(st) if st.get(f'boxes_{c}')]
+    todo = [c for c in cams if ls.load_leds(st[f'cam_{c}'], out, st[f'boxes_{c}']) is None]
+    if not todo:
+        return ['LED pixels learned before.']
+    details = []
+    from_setup = {c: {int(k): v for k, v in (st.get('setup_spots') or {}).get(c, {}).items()} for c in todo}
+    for i, c in enumerate(list(todo)):
+        spots = from_setup[c]
+        if not spots:
+            continue
+        sig = ls.led_signal(st[f'cam_{c}'], spots, len(st[f'boxes_{c}']), os.cpu_count() or 2,
+                            lambda f, i=i: progress((i + f) / len(todo), f'camera {c.upper()}: measuring the LEDs'),
+                            should_stop)
+        if sig is None:
+            raise Stopped()
+        dropped = ls.check_spots(spots, sig[1])
+        spots.update({k: None for k in range(1, len(st[f'boxes_{c}']) + 1) if k not in spots})
+        ls.save_leds(st[f'cam_{c}'], out, st[f'boxes_{c}'], spots, *sig)
+        good = sorted(k for k, v in spots.items() if v)
+        lost = sorted(k for k, v in spots.items() if not v)
+        details.append(f'Camera {c.upper()}: LED pixels from the lab setup for switch(es) {", ".join(map(str, good))}'
+                       + (f'; not seen for {", ".join(map(str, lost))} (hidden or moved - the first light measure is '
+                          'kept there)' if lost else '') + '.')
+        if dropped:
+            details[-1] = '! ' + details[-1]
+        todo.remove(c)
+    if not todo:
+        return details
+    s = sa.Session(st, use_leds=False)
+    res = s.analyze()
+    for i, c in enumerate(todo):
+        on = {}
+        for r in res['trials']:
+            if r.get('on_frame') is not None and c in s.idx and s.idx[c][r['on_frame']] > 0:
+                on.setdefault(r['Target'], []).append(int(s.idx[c][r['on_frame']]))
+        # Switches the first analysis found too few lights for: learn from the first measure's sharp jumps instead
+        short = [k for k in range(1, len(st[f'boxes_{c}']) + 1) if len(on.get(k, [])) < ls.LEARN_MIN_EVENTS]
+        if short and c in s.cams:
+            fps = s.cams[c]['meta']['fps']
+            for k in short:
+                on[k] = ls.spike_onsets(s.cams[c]['light'][k - 1], fps)
+            details.append(f'Camera {c.upper()}: switch(es) {", ".join(map(str, short))} learned from the sharp jumps of '
+                           'the first light measure (it found too few whole lights there).')
+        prog = lambda f, text, i=i: progress((i + f) / len(todo), f'camera {c.upper()}: {text}')
+        spots = ls.learn_spots(st[f'cam_{c}'], st[f'boxes_{c}'], on, lambda f: prog(0.3 * f, 'finding the LEDs'),
+                               should_stop)
+        if spots is None:
+            raise Stopped()
+        found = sorted(k for k, v in spots.items() if v)
+        missing = sorted(k for k, v in spots.items() if not v)
+        if not found:
+            details.append(f'Camera {c.upper()}: no LED found in the switch boxes - the first light measure is used.')
+            continue
+        sig = ls.led_signal(st[f'cam_{c}'], {k: spots[k] for k in found}, len(st[f'boxes_{c}']),
+                            os.cpu_count() or 2, lambda f: prog(0.3 + 0.7 * f, 'measuring the LEDs'), should_stop)
+        if sig is None:
+            raise Stopped()
+        dropped = ls.check_spots(spots, sig[1])
+        if dropped:
+            found = [k for k in found if k not in dropped]
+            missing = sorted(missing + dropped)
+            details.append(f'Camera {c.upper()}: the pixels learned for switch(es) {", ".join(map(str, dropped))} were '
+                           'not their LED (their light signal stayed flat) - left out.')
+        ls.save_leds(st[f'cam_{c}'], out, st[f'boxes_{c}'], spots, *sig)
+        if not found:
+            details.append(f'Camera {c.upper()}: no LED found in the switch boxes - the first light measure is used.')
+            continue
+        details.append(f'Camera {c.upper()}: LED pixels learned for switch(es) {", ".join(map(str, found))}'
+                       + (f'; not found for {", ".join(map(str, missing))} (the first light measure is kept there)'
+                          if missing else '') + '.')
+    return details
 
 
 def check_sync(st):
@@ -744,8 +951,21 @@ def step_analysis(st, progress, should_stop, results_dir=None):
         if sure + agree:
             details.append(f'3D {side} {"wrist" if limb == "upper" else "ankle"}: {sure + agree} frames '
                            f'({agree} of them where MediaPipe was unsure but both cameras agree).')
+    check = tm.block_check([r for r in trials if r['Part'] != ed.IGNORE])
+    details += tm.block_check_lines(check)
+    n_dis = sum(1 for r in found if r.get('cameras_disagree'))
+    if n_dis and not (st.get('roi_a') and st.get('roi_b')):
+        details.append(f'! In {n_dis} trials the two cameras followed different people (the experimenter in view?). '
+                       'Keep the experimenter out of the cameras during blocks, and use a lab setup (its '
+                       'participant area tells the subject from others).')
+    for c, n in sorted(s.not_subject.items()):
+        if n:
+            share = n / max(1, len(s.cams[c]['times']))
+            details.append(f'{"! " if share > 0.02 else ""}Camera {c.upper()}: {n} frames ({100 * share:.1f}%) left out - '
+                           'MediaPipe followed someone outside the participant area (the experimenter?).')
     details += [f'! {w}' for w in res['warnings']]
-    status = STATUS_WARN if res['warnings'] or parts != {k: v for k, v in planned.items() if v} else STATUS_OK
+    status = STATUS_WARN if res['warnings'] or parts != {k: v for k, v in planned.items() if v} or \
+        not all(b['ok'] for b in check) else STATUS_OK
     return status, f'{len(found)} trials in {sum(parts.values())} blocks.', details, s
 
 

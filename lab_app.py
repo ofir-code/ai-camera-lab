@@ -8,6 +8,7 @@ Right: the chosen participant's days. Each day shows its steps; the app runs the
 page shows what it found and lets you change it (then the steps after it run again).
 The steps themselves are in pipeline.py.
 """
+import datetime
 import os
 import sys
 
@@ -143,6 +144,17 @@ class ParticipantDialog(QtWidgets.QDialog):
         f.addRow('Calibration board square (measured)', self.s_square)
         self.c_model = QtWidgets.QComboBox()
         self.c_model.addItems(['full (faster)', 'heavy (steadier skeleton, ~3x slower processing)'])
+        import lab_setup
+        self.setups = lab_setup.list_setups()
+        self.c_setup = QtWidgets.QComboBox()
+        self.c_setup.addItems(['none - calibrate each day from its own videos'] + self.setups)
+        cur = (participant or {}).get('setup') if participant is not None else (self.setups[0] if self.setups else '')
+        self.c_setup.setCurrentIndex(self.setups.index(cur) + 1 if cur in self.setups else 0)
+        self.c_setup.setToolTip('The cameras, table and switches are fixed: the setup\'s calibration, switches, LED '
+                                'pixels and participant area are used, after checking that no camera moved.')
+        fs = QtWidgets.QFormLayout()
+        fs.addRow('Lab setup', self.c_setup)
+        v.addWidget(group('Cameras', fs))
         self.c_model.setCurrentIndex(1 if (participant or {}).get('pose_model', pl.POSE_MODEL_DEFAULT) == 'heavy' else 0)
         f.addRow('MediaPipe pose model', self.c_model)
         self.adv = group('Settings (usually left as they are)', f)
@@ -183,6 +195,10 @@ class ParticipantDialog(QtWidgets.QDialog):
 
     def pose_model(self):
         return 'heavy' if self.c_model.currentIndex() == 1 else 'full'
+
+    def setup(self):
+        i = self.c_setup.currentIndex()
+        return self.setups[i - 1] if i > 0 else ''
 
     def design(self):
         return dict(tested_side=self.c_tested.currentText(), contralateral=self.k_contra.isChecked(),
@@ -510,11 +526,28 @@ class DayView(QtWidgets.QWidget):
             row.addWidget(b)
         row.addStretch()
         v.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        b_use = QtWidgets.QPushButton('Use the lab setup…')
+        b_use.setToolTip('Cameras not moved since the setup was made: its calibration, switches, LED pixels and '
+                         'participant area (each camera is checked first)')
+        b_use.clicked.connect(self.calib_setup)
+        b_save = QtWidgets.QPushButton('Save this day as the lab setup…')
+        b_save.setToolTip('After a good day (board calibration, all switches and LEDs): the next days reuse it')
+        b_save.clicked.connect(self.save_setup)
+        b_lab = QtWidgets.QPushButton('Make the lab 3D model from a board recording…')
+        b_lab.setToolTip('Once, with the cameras at their fixed places: the two videos of the board carried through '
+                         'the whole room (each camera\'s lens and where the cameras are, checked everywhere)')
+        b_lab.clicked.connect(self.make_lab_model)
+        row.addWidget(b_lab)
+        row.addWidget(b_use)
+        row.addWidget(b_save)
+        row.addStretch()
+        v.addWidget(group('Lab setup (cameras fixed)', row))
         v.addWidget(QtWidgets.QLabel(
             'For a good calibration: at the start of the session hold the board where both cameras see it and slowly '
             'tilt and move it for 20-30 s (filling about 10-20 % of the picture).'))
         v.addStretch()
-        self.edit_widgets += [b_apply, b_clips, b_file, b_none]
+        self.edit_widgets += [b_apply, b_clips, b_file, b_none, b_use, b_save, b_lab]
         return w
 
     def refresh_calibration(self):
@@ -552,6 +585,89 @@ class DayView(QtWidgets.QWidget):
             self.st['calibration'] = p
             self.st['calibration_source'] = 'file'
             self.run_again_step('calibration')
+
+    def calib_setup(self):
+        import lab_setup
+        if self.st is None:
+            return
+        names = lab_setup.list_setups()
+        if not names:
+            QtWidgets.QMessageBox.information(self, 'Lab setup', 'No lab setup saved yet: after a good day, use '
+                                              '"Save this day as the lab setup".')
+            return
+        cur = self.st.get('setup') if self.st.get('setup') in names else names[0]
+        name, ok = QtWidgets.QInputDialog.getItem(self, 'Lab setup', 'Use the setup:', names, names.index(cur), False)
+        if ok and name:
+            self.st['setup'] = name
+            self.st['calibration_source'] = 'setup'
+            self.run_again_step('calibration')
+
+    def save_setup(self):
+        import lab_setup
+        if self.st is None:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, 'Save as the lab setup',
+                                                  'Name of the setup (an existing name is replaced):',
+                                                  text=self.st.get('setup') or 'lab')
+        if not ok or not name.strip():
+            return
+        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            s = lab_setup.save_setup(self.st, name)
+        except (ValueError, OSError) as e:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, 'Lab setup', str(e))
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        leds = '; '.join(f'camera {c.upper()}: LEDs of switch(es) {", ".join(sorted(v["leds"])) or "none"}'
+                         for c, v in s['cameras'].items())
+        QtWidgets.QMessageBox.information(self, 'Lab setup', f'Saved "{s["name"]}" (cameras {s.get("distance_cm") or 0:.0f} '
+                                          f'cm apart). {leds}.\n\nChoose it for new participants (Lab setup).')
+
+    def make_lab_model(self):
+        """The lab's 3D model, once, from a board recording made for it (lab_setup.make_lab_setup)."""
+        import lab_setup
+        start = os.path.expanduser('~/Downloads')
+        va, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Board recording - camera A (first chapter)', start,
+                                                      'Videos (*.mp4 *.MP4 *.mov *.MOV)')
+        if not va:
+            return
+        vb, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Board recording - camera B (first chapter)',
+                                                      os.path.dirname(va), 'Videos (*.mp4 *.MP4 *.mov *.MOV)')
+        if not vb:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, 'Lab 3D model', 'Name of the lab setup (an existing name is '
+                                                  'replaced):', text='Lab ' + datetime.date.today().strftime('%d %b %Y'))
+        if not ok or not name.strip():
+            return
+        square, ok = QtWidgets.QInputDialog.getDouble(self, 'Lab 3D model', 'Board square size as printed (mm):',
+                                                      float((self.st or {}).get('square_mm') or 38.0), 5.0, 300.0, 2)
+        if not ok:
+            return
+        dlg = QtWidgets.QProgressDialog('Looking for the board in both videos…', 'Stop', 0, 1000, self)
+        dlg.setWindowTitle('Lab 3D model')
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        self.lab_worker = Worker(lambda progress, stop: lab_setup.make_lab_setup(name, va, vb, square, progress, stop))
+        self.lab_worker.progress.connect(lambda f, t: (dlg.setValue(int(1000 * f)), dlg.setLabelText(t)))
+        dlg.canceled.connect(lambda: setattr(self.lab_worker, 'stop_requested', True))
+
+        def done(r):
+            dlg.close()
+            setup, res = r if r else (None, None)
+            if setup is None:
+                return
+            QtWidgets.QMessageBox.information(
+                self, 'Lab 3D model', f'Saved the lab setup "{setup["name"]}".\n\n{setup["calibration"]["report"]}\n\n'
+                'Next: run the first session with "Use the lab setup…", check its switches and LEDs, then "Save this '
+                'day as the lab setup" (same name) - it keeps this 3D model.')
+
+        def failed(m):
+            dlg.close()
+            QtWidgets.QMessageBox.warning(self, 'Lab 3D model', m)
+        self.lab_worker.done.connect(done)
+        self.lab_worker.failed.connect(failed)
+        self.lab_worker.start()
 
     def calib_none(self):
         if self.st is None:
@@ -659,8 +775,9 @@ class DayView(QtWidgets.QWidget):
             self._frame = read_frame(st[f'cam_{cam}'])
             self._frame_key = key
         self.boxview.show_frame(self._frame, boxes, st.get(f'roi_{cam}'))
-        self.l_area.setText(f'Camera {cam.upper()}: ' + ('MediaPipe looks only inside the dashed box.'
-                            if st.get(f'roi_{cam}') else 'MediaPipe looks at the whole picture.'))
+        self.l_area.setText(f'Camera {cam.upper()}: ' + ('only a person whose hips are inside the dashed box is '
+                            'measured (others, e.g. the experimenter, are left out).'
+                            if st.get(f'roi_{cam}') else 'whoever MediaPipe follows is measured (no participant area).'))
         n = len(boxes or [])
         self.l_sw.setText(f'  {n} of {ek.N_SWITCHES} switches. Numbered 1-5 from the subject\'s RIGHT to LEFT - use '
                           'Flip if it\'s the other way. A box should include the light.')
@@ -691,14 +808,15 @@ class DayView(QtWidgets.QWidget):
             return
         self.drawing_area = True
         self.boxview.start_drawing()
-        self.l_sw.setText('  Drag a box around the participant, her chair and the table: head to feet, all 5 switches.')
+        self.l_sw.setText('  Drag a box around where the participant can be: her chair / bed and the table. Only a person '
+                          'whose hips are inside it is measured.')
 
     def set_area(self, box):
-        """The participant area of the chosen camera (None = the whole picture): processing is redone."""
+        """The participant area of the chosen camera (None = none): the analysis is redone."""
         if self.st is None or self.st.get(f'roi_{self.sw_cam()}') == box:
             return
         self.st[f'roi_{self.sw_cam()}'] = box
-        pl.mark_todo(self.st, 'processing')
+        pl.mark_todo(self.st, 'analysis')
         self.save()
         self.session = None
         self.refresh()
@@ -1084,7 +1202,7 @@ class LabApp(QtWidgets.QMainWindow):
             return
         try:
             p = pl.new_participant(dlg.e_id.text(), dlg.design(), dlg.settings(), dlg.s_square.value(),
-                                   pose_model=dlg.pose_model())
+                                   pose_model=dlg.pose_model(), setup=dlg.setup())
         except ValueError as e:
             QtWidgets.QMessageBox.warning(self, 'New participant', str(e))
             return
@@ -1113,7 +1231,7 @@ class LabApp(QtWidgets.QMainWindow):
         dlg = ParticipantDialog(self, p)
         if dlg.exec():
             pl.update_participant(p, dlg.design(), dlg.settings(), dlg.s_square.value(),
-                                  pose_model=dlg.pose_model())
+                                  pose_model=dlg.pose_model(), setup=dlg.setup())
             self.on_select()
             self.refresh_list()
 

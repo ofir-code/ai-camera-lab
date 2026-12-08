@@ -150,23 +150,51 @@ class Session:
     camera A, plus camera B's frames from before camera A started and after it stopped - so if one camera
     stops early (or starts late), the analysis continues with the other camera alone."""
 
-    def __init__(self, state):
+    def __init__(self, state, use_leds=True):
         """Load the per-frame data (caches) of the session's camera(s) and line up their times.
 
-        Input: state - the session's settings. Cameras without a processed cache are left out.
+        Inputs: state - the session's settings; use_leds - use the learned LED pixels' light signal (led_spots)
+        where there is one. Cameras without a processed cache are left out.
         """
         self.state = state
         self.folder = session_dir(state)
         self.cams = {}
+        self.led_switches = {}
+        self.not_subject = {}           # camera -> frames left out: the person followed was not in the participant area
         for c in ('a', 'b'):
             if state.get(f'cam_{c}') and state.get(f'boxes_{c}'):
                 cache = se.load_cache(state[f'cam_{c}'], self.folder, state[f'boxes_{c}'],
-                                      state.get('pose_model', 'full'), state.get(f'roi_{c}'))
+                                      state.get('pose_model', 'full'), None)
                 if cache is not None:
+                    if use_leds:
+                        self._use_leds(c, cache)
+                    self.not_subject[c] = se.drop_outside(cache, state.get(f'roi_{c}'))
                     self.cams[c] = cache
         self.A, self.B = self.cams.get('a'), self.cams.get('b')
         self.result = None
         self._timeline()
+
+    def _use_leds(self, c, cache):
+        """Replace the first light measure by the learned LED pixels' signal for the switches that have one."""
+        import led_spots
+        leds = led_spots.load_leds(self.state[f'cam_{c}'], self.folder, self.state[f'boxes_{c}'])
+        if leds is None:
+            return
+        t, sig, spots = leds
+        light = np.array(cache['light'], dtype=np.float32)
+        j = _nearest(np.asarray(t, float), np.asarray(cache['times'], float), 500 / cache['meta']['fps'])
+        ok = j >= 0
+        used = []
+        for s, sp in spots.items():
+            if not sp or s > light.shape[0] or ok.sum() < 0.9 * len(j) or not led_spots.spot_seen(sig[s - 1], sp.get('jump')):
+                continue                        # (a spot whose signal stays flat was not that LED: first measure kept)
+            row = np.interp(np.arange(len(j)), np.nonzero(ok)[0], sig[s - 1][j[ok]])
+            if np.isfinite(row).all():
+                light[s - 1] = row
+                used.append(s)
+        if used:
+            cache['light'] = light
+            self.led_switches[c] = used
 
     @property
     def ready(self):
@@ -289,7 +317,8 @@ class Session:
                                   self.track_2d('b', k, 0.0), ca, cb)
                 track3[k], self.track3_how[k] = X, how
             sources.insert(0, dict(name='3D', cam=None, switch_pos=tri(sa_['switch_pos'], sb_['switch_pos']),
-                                   switch_size=np.ones(len(sa_['switch_pos'])), track=track3))
+                                   switch_size=np.ones(len(sa_['switch_pos'])), track=track3,
+                                   disagree={k: how == 'disagree' for k, how in self.track3_how.items()}))
             units = f'3D, {cal_units} (trials marked camera A/B: px of that camera)'
             n3 = self.reach_3d(res['trials'], sources[0]['switch_pos'], ca, cb, track_3d, cal_units)
             if n3 is not None:
@@ -405,10 +434,49 @@ class Session:
                 'Camera B': st.get('cam_b') or '-', 'Units': self.units,
                 'Switch order': ', '.join(map(str, self.result['pattern'])),
                 'Warnings': ' | '.join(self.result['warnings']) or '-'}
-        tm.write_analysis_xlsx(base + '_analysis.xlsx', {st['subject']: rows}, info, self.units)
+        tm.write_analysis_xlsx(base + '_analysis.xlsx', {st['subject']: rows}, info, self.units,
+                               check=tm.block_check(trials))
         with open(os.path.join(self.folder, 'trials.json'), 'w') as f:
             json.dump([{k: tm._cell(v) for k, v in r.items()} for r in rows], f)
         return base + '_trials.csv', base + '_analysis.xlsx'
+
+
+ROI_MARGIN = 0.06        # suggested participant area: the subject's points and the switches, grown by this share
+ROI_MIN_FRAMES = 500     # ... from at least this many frames where both cameras agree on the subject
+
+
+def suggest_roi(session):
+    """The participant area of each camera (x0, y0, x1, y1 as fractions), learned from an analysed session: every
+    body point MediaPipe gave in the moments both cameras saw the same wrist / ankle in 3D (so it was the subject,
+    not someone else) during the trials, together with the switch boxes, grown by ROI_MARGIN. Only a person whose hips are inside it is then measured, so the analysis
+    can't jump to the experimenter. Returns {camera: [x0, y0, x1, y1]} (cameras without enough frames left out)."""
+    how = getattr(session, 'track3_how', None) or {}
+    trials = (session.result or {}).get('trials') or []
+    sure = np.zeros(len(session.times), bool)
+    for r in trials:                    # inside the trials, the limb doing the task (not between blocks)
+        h = how.get((r['Limb'], r['Side']))
+        if h is not None and r.get('on_frame') is not None and r.get('off_frame') is not None:
+            sure[r['on_frame']:r['off_frame'] + 1] |= h[r['on_frame']:r['off_frame'] + 1] == 'sure'
+    out = {}
+    for c, cache in session.cams.items():
+        frames = session.idx[c][np.nonzero(sure)[0]]
+        frames = np.unique(frames[frames >= 0])
+        if len(frames) < ROI_MIN_FRAMES:
+            continue
+        w, h = cache['meta']['size']
+        pts = np.asarray(cache['pose'])[frames]
+        pts = pts[pts[:, :, 2] >= 0.5][:, :2]
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if len(pts) < ROI_MIN_FRAMES:
+            continue
+        lo, hi = np.percentile(pts, 2, axis=0) / (w, h), np.percentile(pts, 98, axis=0) / (w, h)
+        boxes = np.array(session.state[f'boxes_{c}'], float)
+        lo = np.minimum(lo, boxes[:, :2].min(axis=0))
+        hi = np.maximum(hi, boxes[:, 2:].max(axis=0))
+        grow = ROI_MARGIN * (hi - lo)
+        lo, hi = np.clip(lo - grow, 0, 1), np.clip(hi + grow, 0, 1)
+        out[c] = [round(float(v), 4) for v in (lo[0], lo[1], hi[0], hi[1])]
+    return out
 
 
 def export_all(results_dir=RESULTS_DIR, path=None):

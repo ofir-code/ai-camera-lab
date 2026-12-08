@@ -58,6 +58,7 @@ MEASURES = ['responsetime', 'movementtime', 'straighlinedeviation', 'numpeaks', 
 # comparing with the previous system; responsetime / movementtime are the app's (negative RT when anticipated).
 REACH_CM = 12.0         # 3D: the hand / foot reached the switch when its closest point is this near the switch's
                         # centre (checked against the light-switch system: at the press it is ~6-12 cm)
+DISAGREE_SHARE = 0.2     # both cameras sure but not on the same point for this share of a trial -> flagged
 REPRESS_S = 0.4          # hand/foot on the switch this long before the light went off -> pressed again? (usual ~0.1 s)
 OUTLIER_MAD = 3.5        # RT / MT further than this many (scaled) MADs from its limb's median -> unusual
 
@@ -222,6 +223,20 @@ def _homes(trials, track):
     return homes
 
 
+def _at_home(track, frame, home, target_pos):
+    """Is the marker at its home position when the light comes on (the nearest seen point within 5 frames)?
+    Unknown (no track / home) counts as at home."""
+    if track is None or home is None:
+        return True
+    seg = track[max(0, frame - 5):frame + 6]
+    seg = seg[~np.isnan(seg[:, 0])]
+    if not len(seg):
+        return True
+    reach = np.linalg.norm(np.asarray(target_pos) - home)
+    d = np.min(np.linalg.norm(seg - home, axis=1))
+    return reach <= 0 or d / reach <= HOME_ZONE
+
+
 def measure_trials(trials, times_ms, sources):
     """Add measures and flags to the trial rows (in place).
     sources: list of dict(name, track={(limb, side): (frames, 2 or 3) marker positions}, switch_pos (switches,
@@ -239,7 +254,13 @@ def measure_trials(trials, times_ms, sources):
         key = (r['Limb'], r['Side'])
         a, b = r['window_start'], r['off_frame']
         cover = [np.mean(~np.isnan(src['track'][key][a:b + 1, 0])) if key in src['track'] else 0 for src in sources]
-        order = [0] + sorted(range(1, len(sources)), key=lambda i: -cover[i])
+        dis = sources[0].get('disagree', {}).get(key)
+        r['cameras_disagree'] = bool(dis is not None and np.mean(dis[a:b + 1]) >= DISAGREE_SHARE)
+        # Without 3D: first the cameras whose marker is at home when the light comes on (a camera following another
+        # person - e.g. the experimenter at the computer - is somewhere else), then the one that saw it best
+        away = [not _at_home(src['track'].get(key), r['on_frame'], homes[i].get((r.get('block_index'),) + key),
+                             src['switch_pos'][r['Target'] - 1]) for i, src in enumerate(sources)]
+        order = [0] + sorted(range(1, len(sources)), key=lambda i: (away[i], -cover[i]))
         k = m = None
         for i in order:
             if cover[i] == 0:
@@ -297,6 +318,9 @@ def review_trials(trials):
             exclude.append(f'outcome {out}')
         elif not r.get('Data'):
             exclude.append('no movement data (the hand/foot was not seen)')
+        if out == 'hit' and r.get('cameras_disagree') and r.get('Data') and r['Data'] != '3D':
+            check.append(f"the two cameras saw different people / points (someone else in view?) - measured from "
+                         f"{r['Data']} only")
         if r.get('corrected_from'):
             exclude.append(f"went to switch {r['corrected_from']} first, then corrected")
         gap = None
@@ -318,6 +342,66 @@ def review_trials(trials):
         r['Recommendation'] = 'exclude' if exclude else 'check' if check else ''
         r['Reasons'] = '; '.join(exclude + check)
     return trials
+
+
+BLOCK_TARGET = 0.98      # share of each block's trials that must have full camera data (the pilot's minimum)
+
+
+def lost_reason(r):
+    """Why the cameras did not give this trial's full data ('' = complete). A miss is complete data (the subject
+    didn't press in time) as long as the light was seen; a hit needs the hand / foot in 3D (both cameras)."""
+    out = r.get('Outcome')
+    if r.get('on_frame', 0) is None or out == 'not detected':
+        return 'trial not found in the video (its light was not seen)'
+    if str(r.get('Light_source', '')).startswith('timing'):
+        return 'light not seen - its time was filled in from the timing'
+    if out != 'hit':
+        return ''
+    data = r.get('Data') or ''
+    if not data:
+        return 'the hand / foot was not seen'
+    if data != '3D' and data in ('camera A', 'camera B'):
+        why = ' (the cameras saw different people / points)' if r.get('cameras_disagree') else ''
+        return f'not in 3D - only {data} saw the hand / foot{why}'
+    return ''
+
+
+def block_check(trials, target=BLOCK_TARGET):
+    """Per block: how many trials have full camera data (lost_reason ''). Returns a list of dict(Part, Block,
+    trials, complete, share, ok, lost=[(Sequence, Trial, Target, reason)]) in session order."""
+    blocks = {}
+    for r in trials:
+        b = blocks.setdefault((r['Part'], r['Block']), dict(Part=r['Part'], Block=r['Block'], trials=0,
+                                                            complete=0, lost=[]))
+        b['trials'] += 1
+        why = lost_reason(r)
+        if why:
+            b['lost'].append((r.get('Sequence'), r.get('Trial'), r.get('Target'), why))
+        else:
+            b['complete'] += 1
+    out = list(blocks.values())
+    for b in out:
+        b['share'] = b['complete'] / b['trials'] if b['trials'] else 0.0
+        b['ok'] = b['share'] >= target - 1e-9
+    return out
+
+
+def block_check_lines(check, target=BLOCK_TARGET):
+    """Short text of block_check for the app (one line per block below the target, '!' first)."""
+    if not check:
+        return []
+    good = sum(b['ok'] for b in check)
+    n, done = sum(b['trials'] for b in check), sum(b['complete'] for b in check)
+    lines = [f'Data check: {good} of {len(check)} blocks have full camera data in at least {target:.0%} of their '
+             f'trials ({done} of {n} trials complete).']
+    for b in check:
+        if not b['ok']:
+            causes = {}
+            for *_, why in b['lost']:
+                causes[why.split(' (')[0]] = causes.get(why.split(' (')[0], 0) + 1
+            lines.append(f"! {b['Part']} block {b['Block']}: {b['complete']} of {b['trials']} ({b['share']:.0%}) - "
+                         + '; '.join(f'{v}x {k}' for k, v in causes.items()))
+    return lines
 
 
 # -----------------------------
@@ -432,8 +516,9 @@ def measure_row(subject, session, r):
             **{m: r.get(m, np.nan) for m in MEASURES}, 'touse': bool(r.get('touse'))}
 
 
-def write_analysis_xlsx(path, rows_by_subject, info=None, units=''):
-    """Excel workbook: 'measures' (one row per trial) + the 12 summary sheets (+ 'info')."""
+def write_analysis_xlsx(path, rows_by_subject, info=None, units='', check=None):
+    """Excel workbook: 'measures' (one row per trial) + the 12 summary sheets (+ 'data check': block_check of a
+    session, if given) (+ 'info')."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
@@ -458,6 +543,19 @@ def write_analysis_xlsx(path, rows_by_subject, info=None, units=''):
         for c in sh[1]:
             c.font = Font(bold=True)
         sh.freeze_panes = 'B2'
+    if check is not None:
+        sh = wb.create_sheet('data check')
+        sh.append(['Part', 'Block', 'Trials', 'Complete', 'Share', f'At least {BLOCK_TARGET:.0%}', 'Sequence',
+                   'Trial', 'Target', 'Why not complete'])
+        for b in check:
+            sh.append([b['Part'], b['Block'], b['trials'], b['complete'], round(b['share'], 3),
+                       'yes' if b['ok'] else 'NO'])
+            for seq, tr, tg, why in b['lost']:
+                sh.append(['', '', '', '', '', '', seq, tr, tg, why])
+        for c in sh[1]:
+            c.font = Font(bold=True)
+        sh.freeze_panes = 'A2'
+        sh.column_dimensions['J'].width = 70
     sh = wb.create_sheet('info')
     lines = [('Times', 'seconds (responsetime, movementtime, AT, DT)'),
              ('Distances', units or 'see the analysis settings'),

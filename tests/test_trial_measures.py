@@ -187,6 +187,31 @@ class MeasureTrials(unittest.TestCase):
         self.assertTrue(np.isnan(trials[0]['endpointdistance']))
         self.assertAlmostEqual(trials[0]['responsetime'], 0.28, places=6)
 
+    def test_fallback_skips_camera_on_someone_else(self):
+        """No 3D in the first trial because camera A follows another person (away from home when the light comes
+        on): camera B, whose marker is at home, is used instead - and the trial is flagged."""
+        _, one = reach()
+        n = len(one)
+        xy = np.concatenate([one] * 6)
+        t_ms = np.arange(len(xy)) / FPS * 1000
+        trials = [dict(trial_row(1, 60 + k * n, 140 + k * n, k * n), block_index=0) for k in range(6)]
+        wrong = xy.copy()
+        wrong[:n] += (900, 600)                          # trial 1: camera A is on the experimenter
+        three = np.column_stack([xy, np.zeros(len(xy))])
+        three[:n] = np.nan
+        dis = np.zeros(len(xy), bool)
+        dis[:n] = True
+        s3d = dict(name='3D', track={('upper', 'right'): three}, switch_pos=np.column_stack([SWITCHES, np.zeros(5)]),
+                   switch_size=np.ones(5), disagree={('upper', 'right'): dis})
+        ca = dict(name='camera A', track={('upper', 'right'): wrong}, switch_pos=SWITCHES, switch_size=np.full(5, 40.0))
+        cb = dict(name='camera B', track={('upper', 'right'): xy}, switch_pos=SWITCHES, switch_size=np.full(5, 40.0))
+        tm.measure_trials(trials, t_ms, [s3d, ca, cb])
+        self.assertEqual(trials[0]['Data'], 'camera B')
+        self.assertTrue(trials[0]['cameras_disagree'])
+        self.assertIn('different people', trials[0]['Reasons'])
+        self.assertEqual(trials[1]['Data'], '3D')
+        self.assertFalse(trials[1]['cameras_disagree'])
+
     def test_miss_not_used(self):
         src = dict(name='camera A', track={('upper', 'right'): self.xy}, switch_pos=SWITCHES,
                    switch_size=np.full(5, 40.0))
@@ -271,3 +296,20 @@ class ReviewTrials(unittest.TestCase):
         self.assertTrue(slow['Clean'])                 # unusual, but not an error
         self.assertEqual(nodata['Recommendation'], 'exclude')
         self.assertTrue(all(r['touse'] for r in rows))   # nothing left out automatically
+
+
+class BlockCheck(unittest.TestCase):
+    def test_block_check(self):
+        def row(block, trial, outcome='hit', data='3D', light='video', dis=False):
+            return dict(Part='pre_test', Block=block, Sequence=1, Trial=trial, Target=1, Outcome=outcome,
+                        on_frame=10, Light_source=light, Data=data, cameras_disagree=dis)
+        trials = [row(1, k) for k in range(1, 50)] + [row(1, 50, 'miss', '')]          # 50 of 50: a miss is data
+        trials += [row(2, k) for k in range(1, 49)] + [row(2, 49, data='camera A', dis=True),
+                                                       row(2, 50, light='timing')]
+        check = tm.block_check(trials)
+        self.assertEqual([(b['complete'], b['trials'], b['ok']) for b in check], [(50, 50, True), (48, 50, False)])
+        self.assertIn('different people', check[1]['lost'][0][3])
+        self.assertIn('timing', check[1]['lost'][1][3])
+        lines = tm.block_check_lines(check)
+        self.assertTrue(lines[0].startswith('Data check: 1 of 2 blocks'))
+        self.assertTrue(lines[1].startswith('! pre_test block 2: 48 of 50 (96%)'))

@@ -62,7 +62,7 @@ class Test3DAgreement(unittest.TestCase):
         sure_a[[1, 2]] = np.nan                          # frames 1-2: MediaPipe unsure in camera A
         sure_b[2] = np.nan
         X3, how = cc.track_3d(sure_a, sure_b, ra, rb, ca, cb)
-        self.assertEqual(list(how), ['sure', 'agree', 'agree', 'sure', '', 'sure'])
+        self.assertEqual(list(how), ['sure', 'agree', 'agree', 'sure', 'disagree', 'sure'])
         np.testing.assert_allclose(X3[[0, 1, 2, 3]], X[[0, 1, 2, 3]], atol=1e-6)
         self.assertTrue(np.isnan(X3[4]).all())              # sure in both views, but they don't meet: dropped
         # unsure AND not agreeing: not used
@@ -79,5 +79,47 @@ class Test3DAgreement(unittest.TestCase):
         self.assertFalse(np.isnan(tm.marker_track(pose, 'upper', 'right', min_visibility=0.0)).any())
 
 
+
+class LabViews(unittest.TestCase):
+    def test_pick_views_covers_picture(self):
+        import calibrate_cameras as cc
+        size = (800, 600)
+        views = {}
+        for k in range(100):                      # 90 views in the middle, 10 near the corners / edges
+            if k % 10:
+                c = np.array([[380.0, 280], [420, 280], [380, 320], [420, 320]]) + k % 7
+            else:
+                x, y = [(20, 20), (760, 20), (20, 560), (760, 560), (400, 20)][(k // 10) % 5]
+                c = np.array([[x, y], [x + 20, y], [x, y + 20], [x + 20, y + 20]], float)
+            views[k] = (c, np.arange(4))
+        got = cc.pick_views(views, size, 12)
+        self.assertEqual(len(got), 12)
+        corners = [k for k in got if k % 10 == 0]
+        self.assertGreaterEqual(len(corners), 5)        # the views at the edges are taken first
+        self.assertAlmostEqual(cc.coverage({k: views[k] for k in got}, size), cc.coverage(views, size))
+        self.assertEqual(sorted(cc.pick_views({1: views[1]}, size, 5)), [1])
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class PoseEverySecondFrame(unittest.TestCase):
+    """At 100 fps MediaPipe runs on every 2nd frame; the frames between are filled in from their neighbours."""
+
+    def test_step(self):
+        import session_engine as se
+        self.assertEqual(se.pose_step_of(50.0), 1)
+        self.assertEqual(se.pose_step_of(59.94), 1)
+        self.assertEqual(se.pose_step_of(100.0), 2)
+
+    def test_fill(self):
+        import session_engine as se
+        pose = np.full((5, 33, 3), np.nan, np.float32)
+        pose[0, :, :] = [10, 20, 0.9]
+        pose[2, :, :] = [14, 24, 0.5]
+        pose[4, :, :] = np.nan                       # not found there
+        done = np.array([True, False, True, False, True])
+        out = se.fill_skipped(pose, done)
+        np.testing.assert_allclose(out[1, 0], [12, 22, 0.5])
+        self.assertTrue(np.isnan(out[3, 0, 0]))     # a neighbour not found -> stays empty
