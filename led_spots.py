@@ -5,10 +5,19 @@ The first light measure (extract_kinematics.light_energy) looks for bright pink 
 dim LED (seen from the side, or small in the picture) never passes its fixed thresholds, and the red button, tape and
 glow in the box raise its background. Here, after a first analysis has found roughly when each light came on (from
 the lights it did see, and the fixed pause between trials), the frames just after a light came on are compared with
-the frames just before it: the pixels that turn redder every time are that LED (learn_spots). The light signal is
-then the redness of only those pixels minus a ring around them (led_signal), which leaves out the room light, the
-button and the hand. Checked on one session against the light-switch system: switch 2 in camera 1 went from 0% to
-90% of its lights found, its false flashes in camera 2 from 66 to 4.
+the frames just before it: the pixels that change the same way every time are that LED, and the way they change is
+its colour as this camera sees it (learn_spots). The light signal is then that colour in only those pixels minus a
+ring around them (led_signal), which leaves out the room light, the button and the hand. Checked on one session
+against the light-switch system: switch 2 in camera 1 went from 0% to 90% of its lights found, its false flashes in
+camera 2 from 66 to 4.
+
+Each LED's own colour (not a fixed "red" test): a bright LED burns out the camera's pixels to near white in its
+centre, and from further away or at an angle that white centre is most of what the camera sees - the red test then
+loses it. On a lights-only recording of the permanent lab (9 Dec, 5 rounds of the 6 lights): with redness camera B
+saw 10 of its 30 lights (LEDs 3, 4 and 5 never), with each LED's own colour 30 of 30 in both cameras, no false ones.
+Both are tried when learning (learn_spots) and the one that rises at more of the light-ons is kept: redness
+where the light-ons are only roughly known (then a colour learned from them can follow something else). Spots learned
+before this (no 'colour' saved, or colour None) are measured by their redness.
 
 Saved next to the caches as <video name>_leds.npz; the analysis uses it for the switches that have a learned spot
 and keeps the first measure for the others.
@@ -32,7 +41,9 @@ GROW = 0.6               # the learning area: the switch box grown by this much 
 SPOT_T = 4.0             # a pixel belongs to the LED if it turns redder consistently (t value) ...
 SPOT_SHARE = 0.4         # ... by at least this share of the strongest pixel's change
 SPOT_MAX_PX = 400
-MIN_JUMP = 15.0          # mean redness change of the spot (0-255); weaker = no LED found there
+MIN_JUMP = 15.0          # mean change of the spot along its colour (0-255 scale); weaker = no LED found there
+COLOUR_SHARE = 0.5       # the LED's colour: the mean change of the pixels that change at least this share of
+                         # the strongest one
 RING = (7, 19)           # the ring around the spot: between these two dilation sizes (px)
 SIGNAL_SHARE = 0.4       # a learned spot is kept only if its measured signal (spot minus ring) rises above its
                          # median by at least this share of the learned jump. A spot that changed with the whole
@@ -42,8 +53,28 @@ SIGNAL_SHARE = 0.4       # a learned spot is kept only if its measured signal (s
 
 def redness(img):
     """Red minus the larger of green and blue, per pixel (signed). A lit pink/red LED raises it; white light doesn't."""
-    b, g, r = cv2.split(img.astype(np.int16))
+    img = img.astype(np.float32) if img.dtype != np.uint8 else img.astype(np.int16)
+    b, g, r = cv2.split(img)
     return (r - np.maximum(g, b)).astype(np.float32)
+
+
+def led_colour(diffs):
+    """The way an LED changes the picture when it comes on: (events, h, w, 3) BGR changes (just after on minus just
+    before on) -> unit BGR vector (the mean change of the most changing pixels), or None if nothing changed."""
+    m = np.asarray(diffs, np.float32).mean(axis=0)
+    mag = cv2.GaussianBlur(np.linalg.norm(m, axis=2), (5, 5), 0)
+    if mag.max() <= 0:
+        return None
+    u = m[mag >= COLOUR_SHARE * mag.max()].mean(axis=0)
+    n = float(np.linalg.norm(u))
+    return None if n <= 0 else (u / n).astype(np.float32)
+
+
+def project(img, colour=None):
+    """Per pixel: how much of the LED's colour (unit BGR vector) it has; no colour = redness (spots learned before)."""
+    if colour is None:
+        return redness(img)
+    return img.astype(np.float32) @ np.asarray(colour, np.float32)
 
 
 def learn_area(box, w, h):
@@ -55,7 +86,7 @@ def learn_area(box, w, h):
 
 
 def spot_from_diffs(diffs):
-    """The LED's pixels from (events, h, w) redness changes (just after on minus just before on): the connected
+    """The LED's pixels from (events, h, w) changes along its colour (just after on minus just before on): the connected
     group of consistently changing pixels around the strongest one. Returns (mask, mean change) or (None, change)."""
     d = np.asarray(diffs, np.float32)
     if len(d) < LEARN_MIN_EVENTS:
@@ -108,9 +139,9 @@ def learn_spots(video, boxes, light_on_frames, progress=None, should_stop=None):
                     x0, y0, x1, y1 = areas[s]
                     g = got.setdefault((s, e), {'on': []})
                     if role == 'on':
-                        g['on'].append(redness(frame[y0:y1, x0:x1]))
+                        g['on'].append(frame[y0:y1, x0:x1].copy())
                     else:
-                        g['off'] = redness(frame[y0:y1, x0:x1])
+                        g['off'] = frame[y0:y1, x0:x1].copy()
             k += 1
             if progress and k % 50 == 0:
                 progress(k / len(order))
@@ -118,10 +149,28 @@ def learn_spots(video, boxes, light_on_frames, progress=None, should_stop=None):
     src.release()
     spots = {}
     for s in areas:
-        diffs = [np.mean(g['on'], axis=0) - g['off'] for (s2, _), g in got.items()
-                 if s2 == s and g['on'] and 'off' in g]
-        mask, jump = spot_from_diffs(diffs) if diffs else (None, 0.0)
-        spots[s] = None if mask is None else dict(area=list(areas[s]), pix=np.argwhere(mask).tolist(), jump=round(jump, 1))
+        pairs = [(np.mean(g['on'], axis=0, dtype=np.float32), g['off'].astype(np.float32))
+                 for (s2, _), g in got.items() if s2 == s and g['on'] and 'off' in g]
+        diffs = [a - b for a, b in pairs]
+        red = [redness(a) - redness(b) for a, b in pairs]
+        spots[s] = None
+        if len(diffs) < LEARN_MIN_EVENTS:
+            continue
+        best = None                     # redness or the LED's own colour: whichever rises at more of the light-ons
+        for colour in (None, led_colour(diffs)):
+            if colour is None and best is not None:
+                continue
+            d = red if colour is None else [x @ colour for x in diffs]
+            mask, jump = spot_from_diffs(d)
+            if mask is None:
+                continue
+            share = float(np.mean([x[mask].mean() >= SIGNAL_SHARE * jump for x in d]))
+            if best is None or share >= best[0]:
+                best = (share, mask, jump, colour)
+        if best is not None:
+            _, mask, jump, colour = best
+            spots[s] = dict(area=list(areas[s]), pix=np.argwhere(mask).tolist(), jump=round(jump, 1),
+                            colour=None if colour is None else [round(float(v), 4) for v in colour])
     return spots
 
 
@@ -136,7 +185,7 @@ def _masks(spots):
             mask[y, x] = 1
         outer = cv2.dilate(mask, np.ones((RING[1], RING[1]), np.uint8))
         inner = cv2.dilate(mask, np.ones((RING[0], RING[0]), np.uint8))
-        out[int(s)] = (x0, y0, x1, y1, mask > 0, (outer > 0) & (inner == 0))
+        out[int(s)] = (x0, y0, x1, y1, mask > 0, (outer > 0) & (inner == 0), sp.get('colour'))
     return out
 
 
@@ -153,8 +202,8 @@ def _signal_part(job):
         if not ok:
             break
         row = np.full(n_sw, np.nan, np.float32)
-        for s, (x0, y0, x1, y1, mk, rg) in masks.items():
-            e = redness(frame[y0:y1, x0:x1])
+        for s, (x0, y0, x1, y1, mk, rg, colour) in masks.items():
+            e = project(frame[y0:y1, x0:x1], colour)
             row[s - 1] = e[mk].mean() - e[rg].mean()
         rows.append(row)
         times.append(src.last_ms)

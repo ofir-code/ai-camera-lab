@@ -71,12 +71,65 @@ class LearnAndMeasure(unittest.TestCase):
     def test_learn_then_signal(self):
         spots = ls.learn_spots(self.path, [self.box], {1: self.on})
         self.assertIsNotNone(spots[1])
+        self.assertEqual(len(spots[1]['colour']), 3)
         times, sig = ls.led_signal(self.path, spots, 1, workers=1)
         self.assertEqual(sig.shape[0], 1)
         ev, why = ek.find_light_events(sig[0], FPS)
         self.assertEqual(why, '')
         self.assertEqual([a for a, b in ev], self.on)
 
+
+
+class WhiteLed(unittest.TestCase):
+    """An LED so bright that the camera sees it white (its centre burns out), with only a faint pink rim: the
+    redness test hardly sees it, its own learned colour does."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, 'white.avi')
+        w, h, n = 160, 120, 600
+        self.on = [40 + 45 * k for k in range(12)]
+        rng = np.random.default_rng(5)
+        out = cv2.VideoWriter(self.path, cv2.VideoWriter_fourcc(*'MJPG'), FPS, (w, h))
+        for i in range(n):
+            f = np.full((h, w, 3), 120, np.uint8)
+            cv2.rectangle(f, (70, 50), (90, 70), (30, 30, 170), -1)           # the red button
+            if any(a <= i < a + 15 for a in self.on):
+                cv2.circle(f, (100, 55), 4, (245, 245, 255), -1)              # burnt-out (near white) LED
+            f = np.clip(f.astype(np.int16) + rng.integers(-4, 5, f.shape), 0, 255).astype(np.uint8)
+            out.write(f)
+        out.release()
+        self.box = [60 / w, 40 / h, 110 / w, 80 / h]
+
+    def test_colour_is_white(self):
+        spots = ls.learn_spots(self.path, [self.box], {1: self.on})
+        self.assertIsNotNone(spots[1])
+        b, g, r = spots[1]['colour']
+        self.assertTrue(min(b, g, r) > 0.5)                                   # all three channels rise
+        times, sig = ls.led_signal(self.path, spots, 1, workers=1)
+        ev, why = ek.find_light_events(sig[0], FPS)
+        self.assertEqual([a for a, b in ev], self.on)
+
+    def test_redness_misses_it(self):
+        spots = ls.learn_spots(self.path, [self.box], {1: self.on})
+        old = {1: {k: v for k, v in spots[1].items() if k != 'colour'}}       # a spot saved before: redness
+        times, sig = ls.led_signal(self.path, old, 1, workers=1)
+        self.assertFalse(ls.spot_seen(sig[0], spots[1]['jump']))
+
+
+class LedColour(unittest.TestCase):
+    def test_colour_of_change(self):
+        d = np.zeros((10, 30, 30, 3), np.float32)
+        d[:, 10:15, 10:15] = [20, 40, 200]                                    # a red LED's change (BGR)
+        u = ls.led_colour(d)
+        self.assertAlmostEqual(float(np.linalg.norm(u)), 1.0, places=4)
+        self.assertGreater(u[2], 0.9)
+        self.assertIsNone(ls.led_colour(np.zeros((5, 10, 10, 3), np.float32)))
+
+    def test_project_without_colour_is_redness(self):
+        img = np.array([[[10, 20, 200]]], np.uint8)
+        self.assertEqual(float(ls.project(img)[0, 0]), 180.0)
+        self.assertAlmostEqual(float(ls.project(img, [0, 0, 1])[0, 0]), 200.0)
 
 
 class EventShare(unittest.TestCase):

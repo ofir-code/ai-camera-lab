@@ -281,11 +281,14 @@ class TestLearnMissingLeds(unittest.TestCase):
         import led_spots as ls
         boxes = [[0.1, 0.1, 0.2, 0.2]] * 3
         st = dict(subject='x', session='d1', cam_a='a.mp4', cam_b='b.mp4', boxes_a=boxes, boxes_b=boxes)
-        spot = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=30.0)
+        spot = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=30.0, colour=[0.0, 0.0, 1.0])
         times = np.arange(100.0)
-        stored = {'a': (times, np.zeros((3, 100), np.float32), {1: spot, 2: None, 3: spot}),
-                  'b': (times, np.zeros((3, 100), np.float32), {1: spot, 2: spot, 3: spot})}
         ons = list(range(10, 10 + 10 * ls.LEARN_MIN_EVENTS, 10))
+        seen_b = np.zeros((3, 100), np.float32)
+        for f in [x + 1 for x in ons]:                       # camera B's switch 2 already shows every light
+            seen_b[1, f + 1:f + 3] = 20.0
+        stored = {'a': (times, np.zeros((3, 100), np.float32), {1: spot, 2: None, 3: spot}),
+                  'b': (times, seen_b, {1: spot, 2: spot, 3: spot})}
         trials = [dict(Target=2, on_frame=f, Light_source='video') for f in ons]
         trials += [dict(Target=2, on_frame=50, Light_source='timing')]
 
@@ -344,6 +347,61 @@ class TestLearnMissingLeds(unittest.TestCase):
                 mock.patch.object(ls, 'save_leds', lambda *a: saved.update(x=a)):
             self.assertEqual(pl.learn_missing_leds(st, lambda f, t: None, lambda: False, '/nowhere'), [])
         self.assertEqual(saved, {})
+
+
+class TestRelearnLeds(unittest.TestCase):
+    """The second round also learns again a camera's LED that shows too few of the session's lights (or was learned
+    before each LED's own colour was tried) - and keeps the new one only if it shows at least as many."""
+
+    def run_round(self, old_rise, new_rise, old_spot):
+        import led_spots as ls
+        boxes = [[0.1, 0.1, 0.2, 0.2]] * 2
+        st = dict(subject='x', session='d1', cam_a='a.mp4', cam_b='b.mp4', boxes_a=boxes, boxes_b=boxes)
+        good = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=20.0, colour=[0.0, 0.0, 1.0])
+        times = np.arange(300.0)
+        events = list(range(10, 290, 10))
+
+        def signal(share):
+            sig = np.zeros((2, 300), np.float32)
+            for f in events[:int(round(share * len(events)))]:
+                sig[1, f + 1:f + 3] = 15.0
+            return sig
+        stored = {'a': (times, signal(old_rise), {1: good, 2: old_spot}),
+                  'b': (times, signal(1.0), {1: good, 2: good})}
+
+        class FakeSession:
+            def __init__(self, st, use_leds=True):
+                self.idx = {'a': np.arange(300), 'b': np.arange(300)}
+                self.cams = {c: dict(meta=dict(fps=50.0)) for c in 'ab'}
+
+            def analyze(self):
+                return dict(trials=[dict(Target=2, on_frame=f, Light_source='video') for f in events])
+
+        learned, saved = [], {}
+
+        def learn(video, *a, **k):
+            learned.append(video)
+            return {1: None, 2: dict(good, jump=20.0, colour=[0.5, 0.5, 0.7])}
+        with mock.patch.object(pl.sa, 'Session', FakeSession), \
+                mock.patch.object(ls, 'load_leds', lambda v, o, b: stored[v[0]]), \
+                mock.patch.object(ls, 'learn_spots', learn), \
+                mock.patch.object(ls, 'led_signal', lambda *a, **k: (times, signal(new_rise))), \
+                mock.patch.object(ls, 'save_leds', lambda v, o, b, sp, t, s: saved.update({v: (sp, s)})):
+            details = pl.learn_missing_leds(st, lambda f, t: None, lambda: False, '/nowhere')
+        return learned, saved, details
+
+    def test_weak_spot_replaced_by_better(self):
+        old = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=20.0)          # learned before (redness only)
+        learned, saved, details = self.run_round(0.5, 1.0, old)
+        self.assertEqual(learned, ['a.mp4'])                               # camera B's LEDs were fine
+        self.assertEqual(saved['a.mp4'][0][2]['colour'], [0.5, 0.5, 0.7])
+        self.assertIn('50% -> 100%', details[-1])
+
+    def test_old_spot_kept_when_new_is_worse(self):
+        old = dict(area=[0, 0, 10, 10], pix=[[1, 1]], jump=20.0)
+        learned, saved, details = self.run_round(0.95, 0.5, old)
+        self.assertEqual(learned, ['a.mp4'])                               # tried again (no colour tried yet) ...
+        self.assertEqual(saved, {})                                        # ... but the old one stays
 
 
 class TestLearnMissingLedsHidden(unittest.TestCase):

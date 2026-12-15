@@ -749,66 +749,105 @@ def learn_leds(st, progress, should_stop, results_dir=None):
     return details + learn_missing_leds(st, lambda f, t: progress(0.75 + 0.25 * f, t), should_stop, results_dir)
 
 
+def _worst_share(ls, row, groups, fps, jump):
+    """The lowest share of known light-ons a spot's signal shows over the parts of the session (led_spots.event_share
+    per part with enough lights; None if none)."""
+    shares = [ls.event_share(row, fr, fps, jump) for fr in groups.values()
+              if len(groups) == 1 or len(fr) >= ls.EVENT_GROUP_MIN]
+    shares = [x for x in shares if x is not None]
+    return min(shares) if shares else None
+
+
 def learn_missing_leds(st, progress, should_stop, results_dir=None):
-    """Second LED round: for each switch whose LED one camera did not find (its colour changed too little, or the
-    first light measure found too few lights to learn from), learn its pixels from the light-ons of an analysis
-    that uses the LEDs already learned - mostly the other camera's. The moments are then known exactly, so any
-    pixels that change at those moments are found, whatever their colour. Kept only if their signal shows the
-    light over the whole video (check_spots). Returns detail lines."""
+    """Second LED round, from the light-ons of an analysis that uses the LEDs already learned (both cameras, the
+    timing between trials). The moments are then known exactly, so for each camera it (re)learns:
+      - the switches whose LED that camera did not find (its colour changed too little, or the first light measure
+        found too few lights to learn from) - mostly from the other camera's lights;
+      - the switches whose LED pixels show fewer than EVENT_SHARE of those light-ons in some part of the session, or
+        were learned before each LED's own colour was tried (led_spots: a burnt-out, near-white LED).
+    A new spot must pass check_spots / check_events; one that replaces an LED found before must also show at least as
+    many of the light-ons as the old one. Returns detail lines."""
     import led_spots as ls
     out = day_dir(st['subject'], st['session'], results_dir)
     cams = [c for c in cameras_of(st) if st.get(f'boxes_{c}')]
     have = {c: ls.load_leds(st[f'cam_{c}'], out, st[f'boxes_{c}']) for c in cams}
-    miss = {c: [k for k in range(1, len(st[f'boxes_{c}']) + 1) if not have[c][2].get(k)]
-            for c in cams if have[c] is not None}
-    miss = {c: m for c, m in miss.items() if m}
-    if len(cams) < 2 or not miss:
+    have = {c: h for c, h in have.items() if h is not None}
+    if len(cams) < 2 or not have:
         return []
     s = sa.Session(st)
     res = s.analyze()
     details = []
-    for i, c in enumerate(miss):
+    todo = {}
+    for c in have:
         if c not in s.idx:
             continue
+        fps = s.cams[c]['meta']['fps']
         on, by_part = {}, {}
         for r in res['trials']:
-            if r.get('on_frame') is not None and r['Target'] in miss[c] and \
-                    str(r.get('Light_source', '')).startswith('video') and s.idx[c][r['on_frame']] > 0:
-                on.setdefault(r['Target'], []).append(int(s.idx[c][r['on_frame']]))
-                by_part.setdefault(r['Target'], {}).setdefault(r.get('Part'), []).append(int(s.idx[c][r['on_frame']]))
-        on = {k: v for k, v in on.items() if len(v) >= ls.LEARN_MIN_EVENTS}
-        if not on:
-            continue
-        prog = lambda f, text, i=i: progress((i + f) / len(miss), f'camera {c.upper()}: {text}')
+            if r.get('on_frame') is not None and str(r.get('Light_source', '')).startswith('video') and \
+                    s.idx[c][r['on_frame']] > 0:
+                f = int(s.idx[c][r['on_frame']])
+                on.setdefault(r['Target'], []).append(f)
+                by_part.setdefault(r['Target'], {}).setdefault(r.get('Part'), []).append(f)
+        times, signal, old = have[c]
+        olds = {}
+        for k in range(1, len(st[f'boxes_{c}']) + 1):
+            sp = old.get(k)
+            if len(on.get(k, [])) < ls.LEARN_MIN_EVENTS:
+                continue
+            share = _worst_share(ls, signal[k - 1], by_part[k], fps, sp['jump']) if sp else None
+            if not sp or 'colour' not in sp or share is None or share < ls.EVENT_SHARE:
+                olds[k] = share
+        if olds:
+            todo[c] = (olds, {k: on[k] for k in olds}, {k: by_part[k] for k in olds}, fps)
+    for i, (c, (olds, on, by_part, fps)) in enumerate(todo.items()):
+        prog = lambda f, text, i=i: progress((i + f) / len(todo), f'camera {c.upper()}: {text}')
         spots = ls.learn_spots(st[f'cam_{c}'], st[f'boxes_{c}'], on,
-                               lambda f: prog(0.3 * f, 'finding the LEDs it missed'), should_stop)
+                               lambda f: prog(0.3 * f, 'finding the LEDs again'), should_stop)
         if spots is None:
             raise Stopped()
         new = {k: v for k, v in spots.items() if k in on and v}
         if not new:
             continue
         sig = ls.led_signal(st[f'cam_{c}'], new, len(st[f'boxes_{c}']), os.cpu_count() or 2,
-                            lambda f: prog(0.3 + 0.7 * f, 'measuring the LEDs it missed'), should_stop)
+                            lambda f: prog(0.3 + 0.7 * f, 'measuring the LEDs again'), should_stop)
         if sig is None:
             raise Stopped()
+        times, signal, old = have[c]
+        if len(sig[0]) != signal.shape[1]:
+            continue
         ls.check_spots(new, sig[1])
-        weak = ls.check_events(new, sig[1], {k: v for k, v in by_part.items() if k in new}, s.cams[c]['meta']['fps'])
-        new = {k: v for k, v in new.items() if v}
-        if weak:
-            details.append(f'Camera {c.upper()}: the pixels found for switch(es) {", ".join(map(str, sorted(weak)))} '
-                           f'showed only {", ".join(f"{100 * x:.0f}%" for _, x in sorted(weak.items()))} of the lights '
+        weak = ls.check_events(new, sig[1], {k: v for k, v in by_part.items() if k in new}, fps)
+        added, better, kept = [], [], []
+        for k, v in list(new.items()):
+            if not v:
+                continue
+            share = _worst_share(ls, sig[1][k - 1], by_part[k], fps, v['jump'])
+            before = olds.get(k)
+            if old.get(k) and before is not None and (share is None or share < before):
+                kept.append(k)
+                continue
+            (better if old.get(k) else added).append((k, before, share))
+        signal = np.array(signal, np.float32)
+        for k, _, _ in added + better:
+            signal[k - 1] = sig[1][k - 1]
+            old[k] = new[k]
+        if added or better:
+            ls.save_leds(st[f'cam_{c}'], out, st[f'boxes_{c}'], old, times, signal)
+        missed = sorted(k for k in weak if not old.get(k))
+        if missed:
+            details.append(f'Camera {c.upper()}: the pixels found for switch(es) {", ".join(map(str, missed))} '
+                           f'showed only {", ".join(f"{100 * weak[k]:.0f}%" for k in missed)} of the lights '
                            'the other camera saw in a part of the session (hidden by the hand / foot there) - the '
                            'first light measure is kept there.')
-        times, signal, old = have[c]
-        if not new or len(sig[0]) != signal.shape[1]:
-            continue
-        signal = np.array(signal, np.float32)
-        for k, v in new.items():
-            signal[k - 1] = sig[1][k - 1]
-            old[k] = v
-        ls.save_leds(st[f'cam_{c}'], out, st[f'boxes_{c}'], old, times, signal)
-        details.append(f'Camera {c.upper()}: LED pixels for switch(es) {", ".join(map(str, sorted(new)))} learned '
-                       'from the lights seen in the other camera.')
+        if added:
+            details.append(f'Camera {c.upper()}: LED pixels for switch(es) {", ".join(str(k) for k, _, _ in added)} '
+                           'learned from the lights seen in the other camera.')
+        if better:
+            details.append(f'Camera {c.upper()}: LED pixels for switch(es) {", ".join(str(k) for k, _, _ in better)} '
+                           'learned again from the session\'s lights - they now show ' +
+                           ', '.join(f'{100 * (a or 0):.0f}% -> {100 * (b or 0):.0f}%' for _, a, b in better) +
+                           ' of them.')
     return details
 
 
