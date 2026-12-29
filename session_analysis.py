@@ -160,19 +160,54 @@ class Session:
         self.folder = session_dir(state)
         self.cams = {}
         self.led_switches = {}
+        self.lamp_leds = {}             # camera -> LEDs of the lamp house it sees (the lights come only from there)
         self.not_subject = {}           # camera -> frames left out: the person followed was not in the participant area
         for c in ('a', 'b'):
             if state.get(f'cam_{c}') and state.get(f'boxes_{c}'):
                 cache = se.load_cache(state[f'cam_{c}'], self.folder, state[f'boxes_{c}'],
                                       state.get('pose_model', 'full'), None)
                 if cache is not None:
-                    if use_leds:
+                    if not self._use_lamp(c, cache) and use_leds and not state.get('lamp'):
                         self._use_leds(c, cache)
                     self.not_subject[c] = se.drop_outside(cache, state.get(f'roi_{c}'))
                     self.cams[c] = cache
         self.A, self.B = self.cams.get('a'), self.cams.get('b')
+        if self.lamp_leds:              # a camera without the lamp house adds no lights (its switches' LEDs are not used)
+            for c, cache in self.cams.items():
+                if c not in self.lamp_leds:
+                    cache['light'] = np.zeros_like(cache['light'])
         self.result = None
         self._timeline()
+
+    def _use_lamp(self, c, cache):
+        """With a lamp house (lamp_house.py) in the lab setup, the lights come only from its LEDs: replace the light
+        of all switches by them (an LED this camera does not see gives no lights here - the other camera has it).
+        Returns True if this camera's lamp house was measured."""
+        import lamp_house
+        if not (self.state.get('lamp') or {}).get(c):
+            return False
+        got = lamp_house.load_lamp(self.state[f'cam_{c}'], self.folder, self.state['lamp'][c])
+        if got is None:
+            return False
+        t, sig, spots = got
+        j = _nearest(np.asarray(t, float), np.asarray(cache['times'], float), 500 / cache['meta']['fps'])
+        ok = j >= 0
+        if ok.sum() < 0.9 * len(j):
+            return False
+        light = np.zeros_like(np.asarray(cache['light'], np.float32))
+        used = []
+        for s, sp in spots.items():
+            if not sp or s > light.shape[0]:
+                continue
+            row = np.interp(np.arange(len(j)), np.nonzero(ok)[0], sig[s - 1][j[ok]])
+            if np.isfinite(row).all():
+                light[s - 1] = row
+                used.append(s)
+        if not used:
+            return False
+        cache['light'] = light
+        self.lamp_leds[c] = sorted(used)
+        return True
 
     def _use_leds(self, c, cache):
         """Replace the first light measure by the learned LED pixels' signal for the switches that have one."""
@@ -278,6 +313,13 @@ class Session:
         template = template_of(st)
         res = ed.analyze_session(events, self.times, self.fps, touch, template, settings_of(st),
                                  st.get('parts_override'))
+        if st.get('lamp') and not self.lamp_leds:
+            res['warnings'].append('The lamp house was not measured in either camera - run Processing again.')
+        elif self.lamp_leds:
+            hidden = sorted(set(range(1, ek.N_SWITCHES + 1)) - {s for v in self.lamp_leds.values() for s in v})
+            if hidden:
+                res['warnings'].append(f'Lamp house: LED(s) {", ".join(map(str, hidden))} not seen by any camera - '
+                                       'their trials are missing.')
         if noisy_names:
             res['warnings'].append('Flickering light (used only inside blocks): ' + ', '.join(noisy_names) + '.')
         system = st.get('system') or {}
@@ -323,7 +365,7 @@ class Session:
             n3 = self.reach_3d(res['trials'], sources[0]['switch_pos'], ca, cb, track_3d, cal_units)
             if n3 is not None:
                 res['warnings'].append(f'Reaching the switch measured in 3D in {n3[0]} of {n3[1]} trials '
-                                       f'(hand / foot within {tm.REACH_CM:.0f} cm of the switch; the others from the '
+                                       f'(hand / foot within {self.reach_cm():.0f} cm of the switch; the others from the '
                                        'camera image).')
         tm.measure_trials(res['trials'], self.times, sources)
         self.sources = {src['name']: src for src in sources}
@@ -343,13 +385,19 @@ class Session:
         self.result = res
         return res
 
+    def reach_cm(self):
+        """How near the switch position the hand / foot must come to have reached it: the lab setup's own limit when
+        its switch boxes sit on the buttons themselves (lab_setup.set_buttons), else tm.REACH_CM."""
+        return float(self.state.get('reach_cm') or tm.REACH_CM)
+
     def reach_3d(self, trials, switch_pos, ca, cb, track_3d, units):
         """When the hand / foot reached the target switch, in 3D (Touch_ms): the first moment after the light
-        that the closest hand point (wrist, fingers) or foot point (ankle, heel, toe) is within tm.REACH_CM of
+        that the closest hand point (wrist, fingers) or foot point (ankle, heel, toe) is within reach_cm() of
         the switch. In the flat camera image a foot above a switch already looks 'on' it; in 3D it doesn't.
         Trials without a 3D reach keep the camera image's touch. Returns (trials measured in 3D, trials) or None."""
         if units != 'cm':
             return None
+        limit = self.reach_cm()
         dist = {}
         for limb in ('upper', 'lower'):
             for side in ('left', 'right'):
@@ -376,7 +424,7 @@ class Session:
             end = n if r.get('off_frame') is None else min(n, r['off_frame'] + 2)
             d = dist[(r['Limb'], r['Side'])][r['Target'] - 1, r['on_frame']:end]
             with np.errstate(invalid='ignore'):
-                hit = np.nonzero(d <= tm.REACH_CM)[0]
+                hit = np.nonzero(d <= limit)[0]
             if len(hit):
                 r['Touch_ms'] = round(float(self.times[r['on_frame'] + int(hit[0])]), 1)
                 r['Touch_from'] = '3D'

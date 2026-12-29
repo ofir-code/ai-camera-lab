@@ -67,6 +67,14 @@ The timecode is read with `ffprobe` (FFmpeg) if installed - on a Mac `brew insta
 
 Tip for the camera placement: MediaPipe works best when it sees the person roughly from the front or side, upright. A camera straight above (like IMG_012x) sees the arm well but guesses hips/legs under the table.
 
+### Fixed lab: permanent 3D model, lamp house and button positions
+- **Recording** (*Record with both cameras*, top left): starts and stops both GoPros together over their USB cables, so nobody touches them. It first checks both cameras (connected, card, battery, 4K / 100 fps / Linear / HyperSmooth off); if only one starts, it is stopped again. Timecode Sync in the Quik app is still needed before each day.
+- **GoPro Recorder** (`gopro_app.py`; double-click *GoPro Recorder.command* / *.bat*): the same recording window as a small app of its own, with only Start and Stop. `python gopro_app.py --icon` puts its icon on the desktop.
+- **Permanent 3D model** (Calibration page -> *Make the lab 3D model from a board recording*): both lenses and the cameras' places are fitted together to all the board views, using the moments the board was held still. Every day the app compares each camera's picture with the setup's and follows a small move or turn.
+- **Lamp house** (*Learn the lamp house*): a half circle with 5 LEDs that light together with the switches (LED 1 = the subject's right). Once a setup has it, light-ons and light-offs are read **only** from the lamp house, in every frame of both cameras; a light one camera misses is taken from the other. Teach it once from a recording in which each light goes on at least 8 times. If it was bumped, it is looked for again in that day's video.
+- **Button positions** (`lab_setup.set_buttons`): the switch boxes sit on the face of each button, so the 3D switch position is the button itself. `Touch_ms` (arrival) is then the hand within 6 cm of the face instead of 12 cm of the box; MediaPipe's points are inside the hand, 2-3 cm from the face even while it presses.
+- **A press** (`Hit_ms`) is only the light going off before its 1 s window ends. A hand near or on the button without pressing is not a press.
+
 ## Setup on macOS
 The app uses MediaPipe's older `solutions` API, which only exists up to MediaPipe 0.10.21, and that version needs **Python 3.12 or older** (newer MediaPipe for Python 3.13+ no longer has it). To (re)create the environment in this folder:
 ```

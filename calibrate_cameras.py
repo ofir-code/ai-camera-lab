@@ -604,6 +604,121 @@ def coverage(views, size, grid=LAB_GRID):
     return len(seen) / float(grid[0] * grid[1])
 
 
+LAB_STILL_PX = 4.0       # the board moved less than this between two looks (1/4 s): not blurred, and a small error in
+                         # the two videos' timing doesn't matter
+LAB_STILL_MIN = 80       # only when this many such views are left
+
+
+def _still_views(views):
+    """The views in which the board was held (nearly) still, when there are enough of them; else all."""
+    out = {}
+    for k, (px, ids) in views.items():
+        here = dict(zip(np.ravel(ids).tolist(), np.reshape(px, (-1, 2))))
+        for j in (k - 1, k + 1):
+            if j not in views:
+                continue
+            there = dict(zip(np.ravel(views[j][1]).tolist(), np.reshape(views[j][0], (-1, 2))))
+            both = set(here) & set(there)
+            if both and np.median([np.linalg.norm(here[i] - there[i]) for i in both]) < LAB_STILL_PX:
+                out[k] = views[k]
+                break
+    return out if len(out) >= LAB_STILL_MIN else views
+
+
+def _project_jac(X, r, t, g):
+    """Picture points of board points X at pose (r, t) in a camera with lens numbers g = (f, cx, cy, k1, k2, p1, p2),
+    with their derivatives: (points (n, 2), by pose (2n, 6), by lens (2n, 7))."""
+    K = np.array([[g[0], 0, g[1]], [0, g[0], g[2]], [0, 0, 1.0]])
+    p, J = cv2.projectPoints(X, r, t, K, np.array([g[3], g[4], g[5], g[6], 0.0]))
+    return p.reshape(-1, 2), J[:, :6], np.column_stack([J[:, 6] + J[:, 7], J[:, 8], J[:, 9], J[:, 10:14]])
+
+
+def refine_together(cams, R, t, lens_views, stereo_views, rounds=30, huber=1.0):
+    """Both lenses and camera B's place fitted together to all chosen views at once: the board views of one camera
+    (they reach the edges of its picture) and the moments both cameras saw the board (they tie the two lenses to one
+    3D space). Fitting the lenses first and the place after leaves small lens errors in the 3D distances; fitting
+    together only on the shared moments leaves the edges of the pictures free. Pixels are square (one focal length).
+
+    Inputs: cams - [dict(K, dist)] x 2 (start); R, t - camera B's place (start, mm); lens_views - per camera a list of
+    (board points mm (n, 3), picture points (n, 2)); stereo_views - a list of (board points, points in A, points in B).
+    Returns (cams, R, t, rms px of all the points)."""
+    g = np.zeros(20)
+    for v in range(2):
+        K, d = cams[v]['K'], np.ravel(cams[v]['dist'])
+        g[7 * v:7 * v + 7] = [(K[0, 0] + K[1, 1]) / 2, K[0, 2], K[1, 2], d[0], d[1], d[2], d[3]]
+    g[14:17], g[17:20] = cv2.Rodrigues(np.asarray(R, float))[0].ravel(), np.ravel(t)
+    jobs = [((v,), np.float64(X), (np.float64(p),)) for v in range(2) for X, p in lens_views[v]]
+    jobs += [((0, 1), np.float64(X), (np.float64(a), np.float64(b))) for X, a, b in stereo_views]
+    poses = []
+    for vs_, X, ps in jobs:
+        K = np.array([[g[7 * vs_[0]], 0, g[7 * vs_[0] + 1]], [0, g[7 * vs_[0]], g[7 * vs_[0] + 2]], [0, 0, 1.0]])
+        _, r, tt = cv2.solvePnP(X, ps[0], K, np.append(g[7 * vs_[0] + 3:7 * vs_[0] + 7], 0.0))
+        poses.append(np.concatenate([r.ravel(), tt.ravel()]))
+
+    def view(job, pose, g, jac):
+        """Errors (and derivatives by the shared numbers and by this view's pose) of one view."""
+        cams_, X, ps = job
+        e, Jg, Jp = [], [], []
+        for v, p in zip(cams_, ps):
+            r, tt = pose[:3], pose[3:]
+            if v == 1 and len(cams_) == 2:
+                c = cv2.composeRT(r, tt, g[14:17], g[17:20])
+                q, J6, Jl = _project_jac(X, c[0], c[1], g[7:14])
+                M1 = np.block([[c[2], c[3]], [c[6], c[7]]])          # by the board's pose
+                M2 = np.block([[c[4], c[5]], [c[8], c[9]]])          # by camera B's place
+            else:
+                q, J6, Jl = _project_jac(X, r, tt, g[7 * v:7 * v + 7])
+                M1 = M2 = None
+            e.append((q - p).ravel())
+            if jac:
+                G = np.zeros((len(J6), 20))
+                G[:, 7 * v:7 * v + 7] = Jl
+                if M2 is not None:
+                    G[:, 14:20] = J6 @ M2
+                Jg.append(G)
+                Jp.append(J6 if M1 is None else J6 @ M1)
+        e = np.concatenate(e)
+        n = np.repeat(np.linalg.norm(e.reshape(-1, 2), axis=1), 2)
+        w = np.where(n <= huber, 1.0, huber / np.maximum(n, 1e-9))
+        cost = float(np.where(n <= huber, n ** 2, 2 * huber * n - huber ** 2).sum() / 2)
+        return (cost, e, w, np.concatenate(Jg), np.concatenate(Jp)) if jac else (cost, e)
+
+    lam, cost = 1e-3, sum(view(j, p, g, False)[0] for j, p in zip(jobs, poses))
+    for _ in range(rounds):
+        parts = [view(j, p, g, True)[1:] for j, p in zip(jobs, poses)]
+        scale = np.maximum(np.sqrt(sum((Jg ** 2 * w[:, None]).sum(axis=0) for _, w, Jg, _ in parts)), 1e-9)
+        while True:
+            A, b, back = np.zeros((20, 20)), np.zeros(20), []
+            for e, w, Jg, Jp in parts:
+                Jg = Jg / scale
+                U, W, V = Jg.T @ (Jg * w[:, None]), Jg.T @ (Jp * w[:, None]), Jp.T @ (Jp * w[:, None])
+                V[np.diag_indices(6)] *= 1 + lam
+                Vi = np.linalg.inv(V)
+                ep = Jp.T @ (w * e)
+                A += U - W @ Vi @ W.T
+                b += Jg.T @ (w * e) - W @ Vi @ ep
+                back.append((Vi, W, ep))
+            A[np.diag_indices(20)] += lam
+            dg = -np.linalg.solve(A, b)
+            new_p = [p - Vi @ (ep + W.T @ dg) for p, (Vi, W, ep) in zip(poses, back)]
+            new_g = g + dg / scale
+            new_cost = sum(view(j, p, new_g, False)[0] for j, p in zip(jobs, new_p))
+            if np.isfinite(new_cost) and new_cost <= cost:
+                break
+            lam *= 10
+            if lam > 1e8:
+                new_g, new_p, new_cost = g, poses, cost
+                break
+        done = cost - new_cost < 1e-7 * cost
+        g, poses, cost, lam = new_g, new_p, new_cost, max(lam / 10, 1e-9)
+        if done:
+            break
+    err = np.concatenate([view(j, p, g, False)[1] for j, p in zip(jobs, poses)])
+    out = [dict(cams[v], K=np.array([[g[7 * v], 0, g[7 * v + 1]], [0, g[7 * v], g[7 * v + 2]], [0, 0, 1.0]]),
+                dist=np.append(g[7 * v + 3:7 * v + 7], 0.0).reshape(1, 5)) for v in range(2)]
+    return out, cv2.Rodrigues(g[14:17])[0], g[17:20].copy(), float(np.sqrt(np.mean(np.sum(err.reshape(-1, 2) ** 2, 1))))
+
+
 def calibrate_lab(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, per_second=LAB_PER_SECOND,
                   progress=None, should_stop=None, start_s=0.0, seconds=None):
     """The lab's 3D model, made once from a recording for it (the board carried through the whole room and
@@ -633,11 +748,12 @@ def calibrate_lab(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, per
             raise ValueError(f'The board was found in only {len(seen[v])} moments of camera {"AB"[v]} - need 20+ '
                              '(carry it slowly through the whole view, and hold it close to the camera too).')
     cover = [coverage(seen[v], sizes[v]) for v in range(2)]
+    seen = [_still_views(seen[v]) for v in range(2)]
 
     # 1. each camera's lens, from views spread over its whole picture
     if progress:
         progress(0.87, 'fitting each camera\'s lens')
-    cams, lens_rms, used, dropped = [], [], [], 0
+    cams, lens_rms, used, dropped, lens_keys = [], [], [], 0, []
     for v in range(2):
         keys = pick_views(seen[v], sizes[v], LAB_LENS_VIEWS)
         obj = [board_xyz[seen[v][k][1]].astype(np.float32) for k in keys]
@@ -650,6 +766,7 @@ def calibrate_lab(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, per
         cams.append(dict(K=K, dist=dist, size=sizes[v]))
         lens_rms.append(float(rms))
         used.append(len(keys) - len(bad))
+        lens_keys.append(keys)
 
     # 2. where camera B is: the moments both saw the board, spread over camera A's picture
     if progress:
@@ -679,6 +796,13 @@ def calibrate_lab(video_a, video_b, offset_s=0.0, square_mm=BOARD_SQUARE_MM, per
     if not np.isfinite(rms) or not np.all(np.isfinite(t)):
         raise ValueError('The two cameras could not be placed from the board views - record the board again.')
     t = np.asarray(t).ravel()
+
+    # both lenses and camera B's place together, to every chosen view at once (kept only if the fit is sound)
+    lens_views = [[(board_xyz[seen[v][k][1]], np.asarray(seen[v][k][0]).reshape(-1, 2)) for k in lens_keys[v]
+                   if k in seen[v]] for v in range(2)]
+    cams2, R2, t2, rms2 = refine_together(cams, R, t, lens_views, list(zip(obj_s, img_a, img_b)))
+    if np.isfinite(rms2) and rms2 <= max(rms, *lens_rms):
+        cams, R, t, rms = cams2, R2, np.asarray(t2).ravel(), rms2
 
     # 3. check: the board's squares measured in 3D, view by view (all over the work area)
     sq, reproj, view_mm, centres = [], [], [], []
