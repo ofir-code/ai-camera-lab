@@ -203,15 +203,20 @@ def save_setup(st, name, roi=None, root=None, results_dir=None, notes=''):
         fps = float(src.get(cv2.CAP_PROP_FPS) or 0)
         src.release()
         cams[c] = dict(serial=vs.camera_serial(video), size=[w, h], fps=round(fps, 3), boxes=boxes, roi=rois[c],
-                       leds=spots, ref_scale=scale, video=os.path.basename(video), settings=vs.gopro_settings(video))
+                       leds=spots, lamp={str(k): v for k, v in ((st.get('lamp') or {}).get(c) or {}).items() if v},
+                       ref_scale=scale, video=os.path.basename(video), settings=vs.gopro_settings(video))
     shutil.copy(cal, os.path.join(tmp, 'calibration.json'))
     setup = dict(name=name, created=datetime.datetime.now().isoformat(timespec='seconds'),
                  made_from=f"{st['subject']} / {st['session']}", square_mm=st.get('square_mm'),
                  pose_model=st.get('pose_model'), distance_cm=meta.get('distance_cm'), notes=notes, cameras=cams)
+    if st.get('reach_cm'):
+        setup['reach_cm'] = st['reach_cm']
     try:                                    # the lab calibration's report stays with its 3D model
         before = load_setup(name, root)
         if before.get('calibration') and st.get('calibration_source') == 'setup' and st.get('setup') == name:
             setup['calibration'] = before['calibration']
+            if before.get('buttons_cm') and setup.get('reach_cm'):
+                setup['buttons_cm'] = before['buttons_cm']
     except (FileNotFoundError, ValueError, KeyError):
         pass
     with open(os.path.join(tmp, 'setup.json'), 'w') as f:
@@ -261,7 +266,7 @@ def make_lab_setup(name, video_a, video_b, square_mm=None, progress=None, should
         fps = float(src.get(cv2.CAP_PROP_FPS) or 0)
         src.release()
         cams[c] = dict(serial=vs.camera_serial(video), size=[w, h], fps=round(fps, 3), settings=vs.gopro_settings(video),
-                       boxes=None, roi=None, leds={}, ref_scale=scale, video=os.path.basename(video))
+                       boxes=None, roi=None, leds={}, lamp={}, ref_scale=scale, video=os.path.basename(video))
     setup = dict(name=name, created=datetime.datetime.now().isoformat(timespec='seconds'),
                  made_from=f'lab calibration: {os.path.basename(video_a)} / {os.path.basename(video_b)}',
                  square_mm=square_mm, distance_cm=res['distance_cm'], notes=notes, cameras=cams,
@@ -273,6 +278,83 @@ def make_lab_setup(name, video_a, video_b, square_mm=None, progress=None, should
     os.replace(tmp, folder)
     setup['folder'] = folder
     return setup, res
+
+
+def add_lamp(name, videos, root=None, progress=None, should_stop=None):
+    """Teach a setup its lamp house from a recording in which the lights run. videos: {'a': path, 'b': path} (one
+    camera is enough, both are better: each backs the other up). Returns {camera: 'found' or why not}; at least one
+    camera must find it (ValueError)."""
+    import lamp_house
+    setup = load_setup(name, root)
+    out, found = {}, {}
+    for i, (c, video) in enumerate(videos.items()):
+        chk = check_camera(setup, c, video)
+        if chk['state'] == 'moved':
+            out[c] = chk['text']
+            continue
+        try:
+            spots = lamp_house.find_lamp(video, progress=(lambda f, i=i: progress((i + f) / len(videos),
+                                         f'camera {c.upper()}: looking for the lamp house')) if progress else None,
+                                         should_stop=should_stop)
+        except ValueError as e:
+            out[c] = str(e)
+            continue
+        if spots is None:
+            return None
+        w, h = setup['cameras'][c]['size']
+        spots = move_spots(spots, chk, w, h, back=True)        # to where the setup has the camera
+        found[c] = {str(k): v for k, v in spots.items()}
+        out[c] = 'found'
+    if not found:
+        raise ValueError('The lamp house was not found:\n  ' + '\n  '.join(out.values()))
+    edit_setup(name, lambda s: [s['cameras'][c].update(lamp=v) for c, v in found.items()], root)
+    return out
+
+
+BUTTON_REACH_CM = 6.0    # with the switch position on the button's face: the hand reached it this near. In 6 sessions of
+                         # Nov 2026 with a sound 3D model the closest hand point was 2.4-3.4 cm (median) from the face
+                         # as the light went off, 3.5-8 cm in 9 of 10 presses
+BUTTON_AGREE_PX = 5.0    # the two cameras' places of a button may disagree by this much
+
+
+def set_buttons(name, places, box_px=60.0, root=None):
+    """Fixed switch positions, on the buttons themselves. places: {'a': [(x, y)] x 5, 'b': ...} - the middle of each
+    button's face (the side that is pressed) in each camera's picture (video px, switch 1-5). Each becomes a small
+    switch box around that point, so its 3D position (from both cameras) is the button's face. Raises ValueError if
+    the two cameras' places don't meet in 3D. Returns the 3D positions (cm, camera A's axes)."""
+    import calibrate_cameras as cc
+    setup = load_setup(name, root)
+    (ca, cb), _ = cc.load_cameras(os.path.join(setup['folder'], 'calibration.json'))
+    pa, pb = np.float64(places['a']), np.float64(places['b'])
+    X = cc.triangulate_px(pa, pb, ca['K'], cb['K'], cb['R'], cb['t'], ca['dist'], cb['dist'])
+    qa = cc.project(X, ca['K'], ca['dist'], np.eye(3), np.zeros(3))
+    qb = cc.project(X, cb['K'], cb['dist'], cb['R'], cb['t'])
+    off = np.maximum(np.linalg.norm(qa - pa, axis=1), np.linalg.norm(qb - pb, axis=1))
+    if off.max() > BUTTON_AGREE_PX:
+        raise ValueError(f'The two cameras do not agree on where button(s) {", ".join(str(i + 1) for i in np.nonzero(off > BUTTON_AGREE_PX)[0])} '
+                         f'are ({off.max():.0f} px) - mark the same point of the button in both pictures.')
+
+    def change(s):
+        for c, q in (('a', qa), ('b', qb)):
+            w, h = s['cameras'][c]['size']
+            r = box_px / 2
+            s['cameras'][c]['boxes'] = [[round((x - r) / w, 5), round((y - r) / h, 5), round((x + r) / w, 5),
+                                         round((y + r) / h, 5)] for x, y in q]
+        s['buttons_cm'], s['reach_cm'] = np.round(X, 2).tolist(), BUTTON_REACH_CM
+    edit_setup(name, change, root)
+    return X
+
+
+def edit_setup(name, change, root=None):
+    """Change a saved setup in place (change: a function that edits the setup dict)."""
+    path = os.path.join(setup_dir(name, root), 'setup.json')
+    with open(path) as f:
+        setup = json.load(f)
+    change(setup)
+    with open(path + '.tmp', 'w') as f:
+        json.dump(setup, f, indent=1)
+    os.replace(path + '.tmp', path)
+    return setup
 
 
 def camera_turn(dx, dy, angle_deg, K):
@@ -355,6 +437,32 @@ def check_camera(setup, c, video):
     return out
 
 
+def move_at(chk, x, y, w, h, back=False):
+    """How far a point of the setup's picture (video px) moved in today's picture, from check_camera's result: its
+    dx, dy are the move of the picture's middle; away from it the turn and zoom add to that (0.4 degrees is 6 px at
+    800 px from the middle - more than an LED's size). back: from today's picture to the setup's."""
+    a, z = np.radians(chk.get('angle') or 0.0), chk.get('zoom') or 1.0
+    M = z * np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    mid, d, p = np.array([w / 2, h / 2]), np.array([chk.get('dx') or 0.0, chk.get('dy') or 0.0]), np.array([x, y], float)
+    q = np.linalg.solve(M, p - mid - d) + mid if back else M @ (p - mid) + mid + d
+    return float(q[0] - x), float(q[1] - y)
+
+
+def move_box(box, chk, w, h):
+    """A box (fractions of the picture) moved with its own place in the picture (move_at)."""
+    return shift_box(box, *move_at(chk, (box[0] + box[2]) / 2 * w, (box[1] + box[3]) / 2 * h, w, h), w, h)
+
+
+def move_spots(spots, chk, w, h, back=False):
+    """LED spots, each moved with its own place in the picture (move_at, shift_spots)."""
+    out = {}
+    for k, sp in (spots or {}).items():
+        if sp:
+            x0, y0, x1, y1 = sp['area']
+            out.update(shift_spots({k: sp}, *move_at(chk, (x0 + x1) / 2, (y0 + y1) / 2, w, h, back), w, h))
+    return out
+
+
 def shift_box(box, dx, dy, w, h):
     x0, y0, x1, y1 = box
     return [round(x0 + dx / w, 5), round(y0 + dy / h, 5), round(x1 + dx / w, 5), round(y1 + dy / h, 5)]
@@ -384,6 +492,7 @@ def apply_setup(st, results_dir=None, root=None):
     setup = load_setup(st['setup'], root)
     lines, states, shifts = [], {}, {}
     st['setup_cameras'], st['setup_spots'] = [], {}
+    lamp = {}
     for c in pl.cameras_of(st):
         if c not in setup['cameras']:
             continue
@@ -397,13 +506,23 @@ def apply_setup(st, results_dir=None, root=None):
         dx, dy = (chk['dx'], chk['dy']) if chk['state'] == 'shifted' else (0.0, 0.0)
         if chk['state'] == 'shifted':
             shifts[c] = (dx, dy, chk.get('angle', 0.0))
+        if cam.get('lamp'):
+            lamp[c] = {str(k): v for k, v in move_spots(cam['lamp'], chk, w, h).items()}
         if not cam.get('boxes'):                 # a setup made from the lab calibration only: no switches yet
             continue
-        st[f'boxes_{c}'] = [shift_box(b, dx, dy, w, h) for b in cam['boxes']]
+        moved = chk if chk['state'] == 'shifted' else {}
+        st[f'boxes_{c}'] = [move_box(b, moved, w, h) for b in cam['boxes']]
         st[f'roi_{c}'] = shift_box(cam['roi'], dx, dy, w, h) if cam.get('roi') else None
-        st['setup_spots'][c] = {str(k): v for k, v in shift_spots(cam.get('leds') or {}, dx, dy, w, h).items()}
+        st['setup_spots'][c] = {str(k): v for k, v in move_spots(cam.get('leds'), moved, w, h).items()}
         st['setup_cameras'].append(c)
     st['setup_check'] = dict(states=states, lines=lines)
+    if setup.get('reach_cm') and set(st['setup_cameras']) >= set(pl.cameras_of(st)):
+        st['reach_cm'] = setup['reach_cm']       # the boxes sit on the buttons themselves
+    else:
+        st.pop('reach_cm', None)
+    st['lamp'] = lamp                            # the lights come from the lamp house, if the setup has one
+    if lamp:
+        lines.append('The lights are read from the lamp house (camera ' + ' and '.join(c.upper() for c in sorted(lamp)) + ').')
     if 'moved' in states.values() or len(states) < 2:
         return 'moved', lines
     path = os.path.join(pl.day_dir(st['subject'], st['session'], results_dir), 'cameras_setup.json')

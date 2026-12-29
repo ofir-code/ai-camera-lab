@@ -538,7 +538,12 @@ class DayView(QtWidgets.QWidget):
         b_lab.setToolTip('Once, with the cameras at their fixed places: the two videos of the board carried through '
                          'the whole room (each camera\'s lens and where the cameras are, checked everywhere)')
         b_lab.clicked.connect(self.make_lab_model)
+        b_lamp = QtWidgets.QPushButton('Learn the lamp house…')
+        b_lamp.setToolTip('Once per setup: the two videos of a recording in which all 5 lights go on many times. From then '
+                          'on the lights are read only from the lamp house, in both cameras (each backs the other up)')
+        b_lamp.clicked.connect(self.learn_lamp)
         row.addWidget(b_lab)
+        row.addWidget(b_lamp)
         row.addWidget(b_use)
         row.addWidget(b_save)
         row.addStretch()
@@ -547,7 +552,8 @@ class DayView(QtWidgets.QWidget):
             'For a good calibration: at the start of the session hold the board where both cameras see it and slowly '
             'tilt and move it for 20-30 s (filling about 10-20 % of the picture).'))
         v.addStretch()
-        self.edit_widgets += [b_apply, b_clips, b_file, b_none, b_use, b_save, b_lab]
+        self.edit_widgets += [b_apply, b_clips, b_file, b_none, b_use, b_save, b_lab,
+                              b_lamp]
         return w
 
     def refresh_calibration(self):
@@ -665,6 +671,47 @@ class DayView(QtWidgets.QWidget):
         def failed(m):
             dlg.close()
             QtWidgets.QMessageBox.warning(self, 'Lab 3D model', m)
+        self.lab_worker.done.connect(done)
+        self.lab_worker.failed.connect(failed)
+        self.lab_worker.start()
+
+    def learn_lamp(self):
+        """Teach a lab setup its lamp house from a recording in which the lights run (lab_setup.add_lamp)."""
+        import lab_setup
+        names = lab_setup.list_setups()
+        if not names:
+            QtWidgets.QMessageBox.information(self, 'Lamp house', 'No lab setup saved yet: make the lab 3D model first.')
+            return
+        cur = (self.st or {}).get('setup')
+        name, ok = QtWidgets.QInputDialog.getItem(self, 'Lamp house', 'For the setup:', names,
+                                                  names.index(cur) if cur in names else 0, False)
+        if not ok or not name:
+            return
+        videos, start = {}, os.path.expanduser('~/Downloads')
+        for c in 'ab':
+            v, _ = QtWidgets.QFileDialog.getOpenFileName(self, f'Lights recording - camera {c.upper()} (first chapter)',
+                                                         start, 'Videos (*.mp4 *.MP4 *.mov *.MOV)')
+            if not v:
+                return
+            videos[c], start = v, os.path.dirname(v)
+        dlg = QtWidgets.QProgressDialog('Looking for the lamp house…', 'Stop', 0, 1000, self)
+        dlg.setWindowTitle('Lamp house')
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        self.lab_worker = Worker(lambda progress, stop: lab_setup.add_lamp(name, videos, None, progress, stop))
+        self.lab_worker.progress.connect(lambda f, t: (dlg.setValue(int(1000 * f)), dlg.setLabelText(t)))
+        dlg.canceled.connect(lambda: setattr(self.lab_worker, 'stop_requested', True))
+
+        def done(r):
+            dlg.close()
+            if r is None:
+                return
+            QtWidgets.QMessageBox.information(self, 'Lamp house', f'Setup "{name}":\n' + '\n'.join(
+                f'Camera {c.upper()}: ' + ('all 5 LEDs learned.' if t == 'found' else t) for c, t in r.items()))
+
+        def failed(m):
+            dlg.close()
+            QtWidgets.QMessageBox.warning(self, 'Lamp house', m)
         self.lab_worker.done.connect(done)
         self.lab_worker.failed.connect(failed)
         self.lab_worker.start()
@@ -1083,6 +1130,13 @@ class LabApp(QtWidgets.QMainWindow):
 
         left = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(left)
+        self.record_window = None
+        b_rec = QtWidgets.QPushButton('●  Record with both cameras…')
+        b_rec.setToolTip('Start and stop both GoPros together over USB, without touching them')
+        b_rec.setStyleSheet('font-weight:bold; padding:6px; color:#c0392b;')
+        b_rec.clicked.connect(self.open_record)
+        lv.addWidget(b_rec)
+        lv.addSpacing(10)
         lv.addWidget(QtWidgets.QLabel('<b>Participants</b>'))
         self.list = QtWidgets.QListWidget()
         self.list.currentItemChanged.connect(self.on_select)
@@ -1146,6 +1200,15 @@ class LabApp(QtWidgets.QMainWindow):
         self.refresh_list()
         if self.list.count():
             self.list.setCurrentRow(0)
+
+    # ---------- recording ----------
+    def open_record(self):
+        from record_dialog import RecordDialog
+        if self.record_window is None or not self.record_window.isVisible():
+            self.record_window = RecordDialog(self)
+        self.record_window.show()
+        self.record_window.raise_()
+        self.record_window.activateWindow()
 
     # ---------- participants ----------
     def pid(self):
@@ -1322,6 +1385,9 @@ class LabApp(QtWidgets.QMainWindow):
                 return
             self.runner.stop_requested = True
             self.runner.wait(30000)
+        if self.record_window is not None and self.record_window.isVisible() and not self.record_window.close():
+            e.ignore()
+            return
         e.accept()
 
 

@@ -174,6 +174,8 @@ def update_participant(p, design=None, settings=None, square_mm=None, results_di
                 st['calibration_source'] = 'setup' if setup else 'auto'
                 st.pop('setup_cameras', None)
                 st.pop('setup_spots', None)
+                st.pop('lamp', None)
+                st.pop('reach_cm', None)
                 mark_todo(st, 'calibration')
             for step in changed:
                 if step == 'calibration' and st.get('calibration_source') == 'file':
@@ -306,6 +308,8 @@ def set_videos(pid, day, cam_a, cam_b=None, results_dir=None):
                   parts_override=None, touse_override={}, video_notes={})
         st.pop('setup_cameras', None)
         st.pop('setup_spots', None)
+        st.pop('lamp', None)
+        st.pop('reach_cm', None)
         mark_todo(st, 'videos')
     _apply_participant(st, p)
     save_day(st, results_dir)
@@ -319,6 +323,8 @@ def swap_cameras(st, results_dir=None):
     st['cam_a'], st['cam_b'] = st['cam_b'], st['cam_a']
     st['boxes_a'], st['boxes_b'] = st.get('boxes_b'), st.get('boxes_a')
     st['roi_a'], st['roi_b'] = st.get('roi_b'), st.get('roi_a')
+    lamp = st.get('lamp') or {}
+    st['lamp'] = {new: lamp[old] for new, old in (('a', 'b'), ('b', 'a')) if lamp.get(old)}
     st['offset_s'] = -st.get('offset_s', 0.0)
     if st.get('calibration_source') == 'auto':
         st['calibration'] = ''
@@ -729,13 +735,61 @@ def step_processing(st, progress, should_stop, results_dir=None):
             details.append(f'! Camera {c.upper()}: frames missing where the parallel parts meet ({len(gaps)} places) '
                            '- run with LAB_WORKERS=1 to avoid it.')
             status = STATUS_WARN
+    lamp = measure_lamp(st, progress, should_stop, results_dir)
     sync = check_sync(st)
     details += sync
-    details += learn_leds(st, progress, should_stop, results_dir)
+    if lamp is not None:                  # the lights come from the lamp house: nothing to learn from the switches
+        details += lamp + lamp_agreement(st)
+        if any(x.startswith('!') for x in lamp):
+            status = STATUS_WARN
+    else:
+        details += learn_leds(st, progress, should_stop, results_dir)
     if any(x.startswith('Sync not checked') for x in sync):
         details += [x + ' (with the learned LED pixels)' if x.startswith('Videos lined up') else x
                     for x in check_sync(st) if not x.startswith('Sync not checked')]
     return status, f'Every frame processed ({st.get("pose_model", "full")} pose model).', details
+
+
+def measure_lamp(st, progress, should_stop, results_dir=None):
+    """The lights from the lamp house (lamp_house.py), when the day's lab setup has one: its LEDs measured in every
+    frame of both cameras, each camera backing the other up. Returns detail lines, or None without a lamp house."""
+    import lamp_house
+    cams = [c for c in cameras_of(st) if (st.get('lamp') or {}).get(c)]
+    if not cams:
+        return None
+    out = day_dir(st['subject'], st['session'], results_dir)
+    details = []
+    for i, c in enumerate(cams):
+        video, spots = st[f'cam_{c}'], st['lamp'][c]
+        got = lamp_house.load_lamp(video, out, spots)
+        if got is not None:
+            used, note = got[2], 'measured before'
+        else:
+            r = lamp_house.measure(video, out, spots, os.cpu_count() or 2, lambda f, i=i: progress(
+                (i + f) / len(cams), f'camera {c.upper()}: measuring the lamp house'), should_stop)
+            if r is None:
+                raise Stopped()
+            used, note = r
+        lost = [k for k in sorted(used) if not used[k]]
+        details.append(f'{"! " if lost else ""}Camera {c.upper()}: lamp house, {len(used) - len(lost)} of '
+                       f'{len(used)} LEDs seen' + (f' (not {", ".join(map(str, lost))})' if lost else '')
+                       + (f' - {note}' if note else '') + '.')
+    return details
+
+
+def lamp_agreement(st):
+    """How the two cameras' lamp house lights agree: seen by both, or by one only (the other backs it up)."""
+    s = sa.Session(st)
+    if len(s.lamp_leds) < 2:
+        return []
+    ev = {c: [(sw, s.cam_times[c][f]) for sw, f, _ in ed.light_events(s.cams[c]['light'], s.cams[c]['meta']['fps'])
+              if f > 0] for c in 'ab'}
+    lo, hi = max(s.coverage[c][0] for c in 'ab') * 1000, min(s.coverage[c][1] for c in 'ab') * 1000
+    ev = {c: [e for e in v if lo + 200 < e[1] < hi - 200] for c, v in ev.items()}
+    only = {c: sum(not any(s1 == s2 and abs(t1 - t2) < 200 for s2, t2 in ev[o]) for s1, t1 in ev[c])
+            for c, o in (('a', 'b'), ('b', 'a'))}
+    return [f'Lamp house: {len(ev["a"]) - only["a"]} lights seen by both cameras, {only["a"]} only by camera A, '
+            f'{only["b"]} only by camera B.']
 
 
 def learn_leds(st, progress, should_stop, results_dir=None):
